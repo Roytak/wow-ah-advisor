@@ -36,12 +36,17 @@ def buy_list(
     hold_days: float = 3.0,
     max_items: int = 6,
     max_share_per_item: float = 0.4,
-    market_share: float = 0.1,
+    market_share: float = 0.15,
     categories: list[str] | None = None,
     exclude_item_ids: list[int] | None = None,
     min_profit_gold: float | None = None,
 ) -> dict:
     """Rank commodities to buy now for flipping, within a gold budget.
+
+    For each pick: how many to buy and the max price to pay, plus a sell ladder (tranches
+    with list price, units ahead in the queue and expected hours to sell), break-even
+    price and a quick-exit price. The buy depth is chosen by comparing buying only the
+    cheapest levels with buying deeper to remove cheap competition.
 
     budget_gold: gold to invest. min_margin: minimum net profit after the 5% AH cut
     (0.05 = 5%). hold_days: how long you are willing to hold before selling.
@@ -49,13 +54,28 @@ def buy_list(
     fraction of region daily sales x hold_days. categories: optional Blizzard item
     class/subclass names to restrict to (e.g. ["Herb", "Consumable", "Metal & Stone"]);
     default is consumables, tradeskill reagents, gems and enhancements.
-    Returns picks with quantity, max buy price, sell price, expected profit and flags.
     """
     with db.connect(read_only=True) as con:
         return scoring.buy_list(
             con, budget_gold, min_margin, hold_days, max_items, max_share_per_item,
             market_share, categories, exclude_item_ids, min_profit_gold,
         )
+
+
+@mcp.tool()
+def sell_plan(item: str, quantity: int, avg_cost_gold: float, hold_days: float = 3.0,
+              max_price_paid_gold: float | None = None) -> dict:
+    """Sell ladder for units you hold (or are about to buy): tranches with list price,
+    units ahead in the queue and expected hours to sell, plus break-even and quick-exit.
+
+    max_price_paid_gold: if you bought after the latest snapshot (`snapshot_utc`), the
+    highest unit price you paid; snapshot listings at or below it are treated as gone.
+    Leave empty if the snapshot already reflects your purchase. Assumes your units are
+    not listed yet.
+    """
+    with db.connect(read_only=True) as con:
+        item_id, err = _resolve(con, item)
+        return err or scoring.sell_plan(con, item_id, quantity, avg_cost_gold, hold_days, max_price_paid_gold)
 
 
 @mcp.tool()
@@ -112,36 +132,31 @@ def log_purchase(item: str, quantity: int, unit_price_gold: float, note: str | N
 
 @mcp.tool()
 def holdings() -> dict:
-    """Logged purchases per item with current lowest price and fair value."""
+    """Logged purchases per item with a current sell ladder for each."""
     with db.connect(read_only=True) as con:
+        snap = scoring.latest_snapshot(con)
         rows = con.execute(
             """
-            select p.item_id, sum(p.quantity), sum(p.quantity * p.unit_price) / sum(p.quantity),
-                   min(p.ts), max(p.ts)
-            from purchases p group by 1 order by 1
-            """
+            select item_id, sum(quantity), sum(quantity * unit_price) / sum(quantity),
+                   min(ts), max(ts), max(unit_price) filter (where ts > ?)
+            from purchases group by 1 order by 1
+            """,
+            [snap[0] if snap else None],
         ).fetchall()
-        if not rows:
-            return {"holdings": []}
-        ids = [r[0] for r in rows]
-        sigs = scoring.load_signals(con, ids)
-        snap = scoring.latest_snapshot(con)
-        books = scoring.load_books(con, snap[1], ids) if snap else {}
         out = []
-        for item_id, qty, avg, first, last in rows:
-            sig = sigs.get(item_id)
-            fair = sig.fair_value() if sig else None
-            book = books.get(item_id, [])
+        for item_id, qty, avg, first, last, max_paid_after_snap in rows:
+            # purchases after the snapshot: the snapshot still lists what was bought
+            plan = scoring.sell_plan(
+                con, item_id, int(qty), avg / scoring.CPG,
+                max_price_paid_gold=max_paid_after_snap / scoring.CPG if max_paid_after_snap else None,
+            ) if snap else {}
             out.append({
                 "item_id": item_id,
-                "name": sig.name if sig else None,
-                "quantity": qty,
+                "quantity": int(qty),
                 "avg_cost_g": gold(avg),
-                "current_min_price_g": gold(book[0][0]) if book else None,
-                "fair_value_g": gold(fair),
-                "net_if_sold_at_fair_g": gold(qty * ((1 - scoring.FEE) * fair - avg)) if fair else None,
                 "first_bought_utc": first.isoformat(),
                 "last_bought_utc": last.isoformat(),
+                "sell_plan": plan,
             })
         return {"holdings": out}
 

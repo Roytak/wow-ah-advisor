@@ -1,15 +1,13 @@
 """Buy-list scoring for region-wide commodities.
 
-For each commodity:
-  fair value F   = median of the available signals (TSM avg sale price, TSM market
-                   value, TSM 60-day historical, 30-day median daily price, our own
-                   7-day median), capped at 1.05 x max(7-day, 3-day median) so a
-                   falling market is not valued at its old level.
-  sell price S   = min(F, just under the first "wall": the price where cheaper
-                   competing supply left after our purchase exceeds half of the
-                   demand over the holding window).
-  buy            = cheapest listings up to (1 - AH cut) * S / (1 + min_margin),
-                   capped at market_share * sold_per_day * hold_days units.
+  fair value F = median of the available signals (TSM avg sale price, TSM market value,
+                 TSM 60-day historical, 30-day median daily price, our own 7-day median),
+                 capped at 1.25 x TSM avg sale price (what really sells) and at
+                 1.05 x max(7-day, 3-day median) so a falling market is not valued at
+                 its old level.
+  buy + sell   = market.best_buy: for each depth of buying (cheapest level only, ...,
+                 up to (1 - AH cut) * F / (1 + min_margin)), build the sell ladder of the
+                 queue model in market.py and keep the most profitable depth.
 Candidates are ranked by expected profit (at the per-item budget cap) times a
 confidence factor (volatility, trend, data coverage) and filled greedily.
 """
@@ -19,8 +17,10 @@ import datetime as dt
 import math
 import statistics
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from . import config
+from .market import TICK, Ladder, Market, best_buy, build_ladder, remove_cheapest
 
 FEE = config.AH_CUT
 CPG = config.COPPER_PER_GOLD
@@ -74,6 +74,10 @@ class Signals:
         if not vals:
             return None
         f = statistics.median(vals)
+        if self.avg_sale_price:
+            # what actually sells (TSM accounting) beats what is listed
+            f = min(f, 1.25 * self.avg_sale_price)
+            self.fair_inputs["cap_1.25x_avg_sale_price"] = gold(1.25 * self.avg_sale_price)
         recent = max(x for x in (self.m7, self.m3, 0) if x is not None)
         if recent:
             # the next days' exit price is anchored to the recent market, not the long-term one
@@ -183,66 +187,92 @@ def units_for_spend(book, spend: float, max_price: float) -> tuple[int, int, int
     return units, cost, top
 
 
-@dataclass
-class Plan:
-    sig: Signals
-    fair: float
-    sell_price: int
-    max_buy: int
-    units: int
-    cost: int
-    top_price: int
-    ahead_qty: int
-    wall_price: int | None
+# --------------------------------------------------------------------------- market inputs
 
-    @property
-    def profit(self) -> float:
-        return self.units * (1 - FEE) * self.sell_price - self.cost
+def load_inflow(con, item_ids: list[int], max_pairs: int = 6) -> list[tuple[float, dict[int, list[tuple[int, int]]]]]:
+    """New listings (IDs absent from the previous snapshot) per item, for each recent snapshot pair."""
+    snaps = con.execute(
+        "select snapshot_ts, raw_file from snapshots where raw_file <> '' order by snapshot_ts desc limit ?",
+        [max_pairs + 1],
+    ).fetchall()[::-1]
+    pairs = []
+    for (t0, f0), (t1, f1) in zip(snaps, snaps[1:]):
+        gap = (t1 - t0).total_seconds() / 3600
+        if gap > 2.5 or not (Path(f0).exists() and Path(f1).exists()):
+            continue
+        rows = con.execute(
+            f"""
+            select c.item_id, c.unit_price, sum(c.quantity)
+            from read_parquet('{f1}') c anti join read_parquet('{f0}') p using (id)
+            where c.item_id in (select unnest(?::integer[]))
+            group by all
+            """,
+            [item_ids],
+        ).fetchall()
+        per_item: dict[int, list[tuple[int, int]]] = {}
+        for item_id, price, qty in rows:
+            per_item.setdefault(item_id, []).append((price, int(qty)))
+        pairs.append((gap, per_item))
+    return pairs
 
-    @property
-    def roi(self) -> float:
-        return self.profit / self.cost if self.cost else 0.0
+
+def load_own_demand(con, item_ids: list[int]) -> tuple[dict[int, int], int]:
+    """Our (upper-bound) sold estimate per item over the last 24 h, and the number of snapshot pairs."""
+    pairs = con.execute(
+        "select count(distinct snapshot_ts) from commodity_sold_est where snapshot_ts >= now() - interval 24 hour"
+    ).fetchone()[0]
+    rows = con.execute(
+        """
+        select item_id, sum(sold_qty) from commodity_sold_est
+        where snapshot_ts >= now() - interval 24 hour and item_id in (select unnest(?::integer[]))
+        group by 1
+        """,
+        [item_ids],
+    ).fetchall()
+    return {r[0]: int(r[1]) for r in rows}, pairs
 
 
-def plan_item(sig: Signals, book: list[tuple[int, int]], min_margin: float, hold_days: float,
-              market_share: float) -> Plan | None:
-    fair = sig.fair_value()
-    spd = sig.sold_per_day or 0
-    if not fair or spd <= 0 or not book:
-        return None
-    q_market = spd * hold_days * market_share
-    demand_window = spd * hold_days * 0.5
-    sell = fair
-    plan = None
-    for _ in range(4):
-        max_buy = math.floor((1 - FEE) * sell / (1 + min_margin))
-        units, cost, top = buy_cost(book, q_market, max_buy)
-        if units == 0:
-            return None
-        # competing supply left after we take the cheapest `units`
-        skip, ahead, wall = units, 0, None
-        for price, qty in book:
-            left = qty
-            if skip:
-                used = min(skip, qty)
-                skip -= used
-                left -= used
-            if left <= 0:
-                continue
-            if price >= sell:
-                break
-            if ahead + left > demand_window:
-                wall = price
-                break
-            ahead += left
-        new_sell = min(sell, wall - 1) if wall else sell
-        plan = Plan(sig, fair, int(new_sell), max_buy, units, cost, top, ahead, wall)
-        if new_sell >= sell:
-            break
-        sell = new_sell
-    if plan and plan.roi >= min_margin:
-        return plan
-    return None
+def make_market(sig: Signals, book, inflow: list, own: dict[int, int], own_pairs: int,
+                ignore_inflow_upto: int = 0) -> tuple[Market, list[str]]:
+    flags = []
+    tsm_rate = (sig.sold_per_day or 0) / 24
+    demand = tsm_rate
+    if own_pairs >= 6 and tsm_rate > 0:
+        own_rate = own.get(sig.item_id, 0) / own_pairs
+        if own_rate < 0.7 * tsm_rate:
+            flags.append("recent sales slower than TSM's daily average")
+        demand = max(min(tsm_rate, own_rate), 0.5 * tsm_rate)
+    if len(inflow) < 3:
+        flags.append("competitor posting rate partly assumed (fewer than 3 hourly snapshot pairs yet)")
+    market = Market(
+        book=book,
+        demand_per_hour=demand,
+        inflow_pairs=[(hours, per_item.get(sig.item_id, [])) for hours, per_item in inflow],
+        ignore_inflow_upto=ignore_inflow_upto,
+    )
+    return market, flags
+
+
+def ladder_dict(ladder: Ladder, avg_cost: float, units: int) -> dict:
+    return {
+        "sell_ladder": [
+            {
+                "quantity": t.qty,
+                "list_at_each_g": gold(t.price),
+                "units_ahead_of_it": t.ahead,
+                "est_hours_until_sold": round(t.hours, 1),
+                "net_after_cut_g": gold(t.net),
+            }
+            for t in ladder.tranches
+        ],
+        "break_even_each_g": gold(avg_cost / (1 - FEE)),
+        "quick_exit": {
+            "list_at_each_g": gold(ladder.quick_exit_price),
+            "note": "just under the cheapest remaining listing; sells first",
+            "profit_if_all_sold_there_g": gold(units * ((1 - FEE) * ladder.quick_exit_price - avg_cost)),
+        },
+        "est_hours_to_sell_all": round(ladder.hours, 1),
+    }
 
 
 def confidence(sig: Signals) -> tuple[float, list[str]]:
@@ -268,8 +298,14 @@ def confidence(sig: Signals) -> tuple[float, list[str]]:
     return c, flags
 
 
+def _wanted(sig: Signals, want: set[str] | None) -> bool:
+    if want is None:
+        return sig.class_id is None or sig.class_id in DEFAULT_CLASSES
+    return bool({(sig.class_name or "").lower(), (sig.subclass_name or "").lower()} & want)
+
+
 def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float = 3.0,
-             max_items: int = 6, max_share_per_item: float = 0.4, market_share: float = 0.1,
+             max_items: int = 6, max_share_per_item: float = 0.4, market_share: float = 0.15,
              categories: list[str] | None = None, exclude_item_ids: list[int] | None = None,
              min_profit_gold: float | None = None) -> dict:
     snap = latest_snapshot(con)
@@ -284,57 +320,65 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
 
     signals = load_signals(con)
     books = load_books(con, raw_file)
+    pre = []
+    for item_id, sig in signals.items():
+        if item_id in exclude or not _wanted(sig, want):
+            continue
+        fair, book = sig.fair_value(), books.get(item_id)
+        if not fair or not book or not sig.sold_per_day:
+            continue
+        if book[0][0] > (1 - FEE) * fair / (1 + min_margin):
+            continue  # nothing listed cheaply enough
+        pre.append(item_id)
+    inflow = load_inflow(con, pre)
+    own, own_pairs = load_own_demand(con, pre)
 
     cands = []
-    for item_id, sig in signals.items():
-        if item_id in exclude:
-            continue
-        if want is None:
-            if sig.class_id is not None and sig.class_id not in DEFAULT_CLASSES:
-                continue
-        else:
-            names = {(sig.class_name or "").lower(), (sig.subclass_name or "").lower()}
-            if not names & want:
-                continue
-        plan = plan_item(sig, books.get(item_id, []), min_margin, hold_days, market_share)
+    for item_id in pre:
+        sig = signals[item_id]
+        fair = sig.fair_value()
+        market, mflags = make_market(sig, books[item_id], inflow, own, own_pairs)
+        max_units = sig.sold_per_day * hold_days * market_share
+        plan = best_buy(market, fair, min_margin, hold_days, max_units, cap)
         if not plan:
             continue
         conf, flags = confidence(sig)
-        capped_profit = plan.roi * min(plan.cost, cap)
-        cands.append((capped_profit * conf, plan, conf, flags))
+        if plan.roi > 0.6:
+            conf *= 0.5
+            flags = flags + ["unusually high ROI: thin or manipulated market? check manually"]
+        cands.append((plan.profit * conf, sig, fair, market, plan, conf, flags + mflags, max_units))
     cands.sort(key=lambda c: c[0], reverse=True)
 
     picks, remaining = [], budget
-    for _, plan, conf, flags in cands:
+    for _, sig, fair, market, plan, conf, flags, max_units in cands:
         if len(picks) >= max_items or remaining < min_profit:
             break
-        spend = min(plan.cost, cap, remaining)
-        book = books[plan.sig.item_id]
-        units, cost, top = (plan.units, plan.cost, plan.top_price) if spend >= plan.cost else \
-            units_for_spend(book, spend, plan.max_buy)
-        if units == 0:
+        if plan.cost > remaining:
+            plan = best_buy(market, fair, min_margin, hold_days, max_units, remaining)
+            if not plan:
+                continue
+        if plan.profit < min_profit:
             continue
-        profit = units * (1 - FEE) * plan.sell_price - cost
-        if profit < min_profit:
-            continue
-        remaining -= cost
-        spd = plan.sig.sold_per_day or 0
+        remaining -= plan.cost
+        flags = list(flags)
+        if plan.ladder.slow_units:
+            flags.append(f"{plan.ladder.slow_units} units may take longer than {hold_days:g} days")
         picks.append({
-            "item_id": plan.sig.item_id,
-            "name": plan.sig.name,
-            "category": " / ".join(x for x in (plan.sig.class_name, plan.sig.subclass_name) if x),
-            "quantity": units,
-            "buy_up_to_each_g": gold(top),
-            "avg_buy_each_g": gold(cost / units),
-            "total_cost_g": gold(cost),
-            "sell_at_each_g": gold(plan.sell_price),
-            "expected_profit_g": gold(profit),
-            "roi_pct": round(100 * profit / cost, 1),
-            "est_days_to_sell": round((plan.ahead_qty + units) / spd, 1) if spd else None,
-            "competing_supply_below_sell_price": plan.ahead_qty,
-            "region_sold_per_day": round(spd),
-            "fair_value_g": gold(plan.fair),
-            "fair_value_inputs_g": plan.sig.fair_inputs,
+            "item_id": sig.item_id,
+            "name": sig.name,
+            "category": " / ".join(x for x in (sig.class_name, sig.subclass_name) if x),
+            "buy": {
+                "quantity": plan.units,
+                "buy_up_to_each_g": gold(plan.top_price),
+                "avg_cost_each_g": gold(plan.avg_cost),
+                "total_cost_g": gold(plan.cost),
+            },
+            **ladder_dict(plan.ladder, plan.avg_cost, plan.units),
+            "expected_profit_g": gold(plan.profit),
+            "roi_pct": round(100 * plan.roi, 1),
+            "demand_units_per_hour": round(market.demand_per_hour),
+            "fair_value_g": gold(fair),
+            "fair_value_inputs_g": sig.fair_inputs,
             "confidence": round(conf, 2),
             "flags": flags,
         })
@@ -350,21 +394,69 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
         "total_expected_profit_g": gold(sum(p["expected_profit_g"] * CPG for p in picks)),
         "picks": picks,
         "candidates_considered": len(cands),
+        "competition_data_hours": round(sum(h for h, _ in inflow), 1),
         "assumptions": {
             "min_net_margin_after_ah_cut": min_margin,
             "hold_days": hold_days,
             "max_share_of_budget_per_item": max_share_per_item,
             "max_units_vs_region_daily_sales": f"{market_share:.0%} of sold/day x hold_days",
             "ah_cut": FEE,
-            "notes": [
-                "Prices are region-wide (EU commodities). Order book is from the snapshot time; "
-                "listings may already be gone.",
-                "est_days_to_sell assumes your listing is the cheapest after the competing supply "
-                "below it sells; new undercuts make it longer.",
-                "Deposit is ignored (refunded on sale for commodities).",
+            "how_to_read": [
+                "Buy only up to buy_up_to_each_g. The buy depth is chosen by comparing the sell "
+                "ladders of buying shallow (cheap levels only) vs deeper (removing cheap competition).",
+                "Post each sell_ladder tranche at its price. Tranches are sized so each is expected "
+                "to sell within ~6 h, ~24 h and the holding window, given demand and the rate at "
+                "which other sellers post below that price (measured between hourly snapshots).",
+                "quick_exit is the fallback: just under the cheapest remaining listing.",
+                "The order book is from the snapshot time; check the live auction house before buying.",
             ],
         },
     }
+
+
+def sell_plan(con, item_id: int, quantity: int, avg_cost_gold: float, hold_days: float = 3.0,
+              max_price_paid_gold: float | None = None) -> dict:
+    snap = latest_snapshot(con)
+    if not snap:
+        return {"error": "no auction snapshot collected yet"}
+    sig = load_signals(con, [item_id]).get(item_id)
+    book = load_books(con, snap[1], [item_id]).get(item_id, [])
+    if not sig:
+        return {"error": "item not in the latest snapshot"}
+    # listings at or below what the user paid are gone if they bought after the snapshot
+    remaining = ([(p, q) for p, q in book if p > max_price_paid_gold * CPG]
+                 if max_price_paid_gold is not None else book)
+    inflow = load_inflow(con, [item_id])
+    own, pairs = load_own_demand(con, [item_id])
+    paid = int(max_price_paid_gold * CPG) if max_price_paid_gold is not None else 0
+    market, flags = make_market(sig, remaining, inflow, own, pairs, ignore_inflow_upto=paid)
+    avg_cost = avg_cost_gold * CPG
+    fair = sig.fair_value() or 0
+    quick = (remaining[0][0] - TICK) if remaining else fair
+    ladder = build_ladder(market, remaining, quantity, avg_cost, max(fair, quick), hold_days)
+    out = {
+        "item_id": item_id,
+        "name": sig.name,
+        "snapshot_utc": snap[0].isoformat(),
+        "quantity": quantity,
+        "avg_cost_each_g": avg_cost_gold,
+        "snapshot_listings_removed_up_to_g": max_price_paid_gold,
+        "fair_value_g": gold(fair),
+        "demand_units_per_hour": round(market.demand_per_hour),
+        "flags": flags,
+    }
+    if not ladder or not ladder.tranches:
+        out["advice"] = ("No price at or above break-even is expected to sell; hold and re-check, "
+                         "or exit at the quick_exit price.")
+        out["break_even_each_g"] = gold(avg_cost / (1 - FEE))
+        out["quick_exit"] = {"list_at_each_g": gold(quick),
+                             "profit_if_all_sold_there_g": gold(quantity * ((1 - FEE) * quick - avg_cost))}
+        return out
+    out.update(ladder_dict(ladder, avg_cost, quantity))
+    out["expected_profit_g"] = gold(ladder.net - quantity * avg_cost)
+    if ladder.slow_units:
+        out["flags"].append(f"{ladder.slow_units} units may take longer than {hold_days:g} days")
+    return out
 
 
 def resolve_item(con, item: str | int) -> list[tuple[int, str]]:

@@ -1,4 +1,5 @@
-from wow_ah.scoring import Signals, buy_cost, plan_item, units_for_spend
+from wow_ah.market import Market, best_buy, build_ladder, remove_cheapest
+from wow_ah.scoring import Signals, buy_cost, units_for_spend
 
 
 def sig(**kw):
@@ -19,37 +20,74 @@ def test_buy_cost_walks_ladder():
     assert units_for_spend(book, 900, 300) == (7, 900, 200)
 
 
-def test_dip_is_bought_and_sold_at_fair():
-    # 500 units cheap at 7000, then thin supply up to fair value 10000
-    book = [(7_000, 500), (9_800, 100), (12_000, 10_000)]
-    p = plan_item(sig(), book, min_margin=0.05, hold_days=3, market_share=0.1)
-    assert p is not None
-    assert p.units == 500 and p.cost == 3_500_000
-    assert p.sell_price == 10_000
-    assert p.roi > 0.3
+def test_fair_value_capped_by_recent_median():
+    s = sig(avg_sale_price=13_000, market_value=9_000, historical=13_000, m30=11_000, m7=9_000, m3=8_000)
+    assert s.fair_value() == 1.05 * 9_000
 
 
-def test_wall_below_fair_caps_sell_price():
-    # huge supply at 8500 (far more than half the 3-day demand) -> must undercut it
-    book = [(7_000, 500), (8_500, 100_000)]
-    p = plan_item(sig(), book, min_margin=0.05, hold_days=3, market_share=0.1)
-    assert p is not None
-    assert p.sell_price == 8_499
-    assert p.roi >= 0.05
+def test_fair_value_capped_by_real_sale_price():
+    # listings at ~580 g but things actually sell at ~9.5 g
+    s = sig(avg_sale_price=94_900, market_value=5_781_800, historical=9_949_800, m30=9_949_800,
+            m7=8_950_000, m3=8_950_000)
+    assert s.fair_value() == 1.25 * 94_900
 
 
-def test_no_margin_no_plan():
-    book = [(9_600, 1_000)]
-    assert plan_item(sig(), book, min_margin=0.05, hold_days=3, market_share=0.1) is None
+def test_remove_cheapest():
+    assert remove_cheapest([(1, 5), (2, 5)], 7) == [(2, 3)]
 
 
-def test_quantity_capped_by_demand():
-    book = [(5_000, 40), (10_500, 1_000_000)]
-    p = plan_item(sig(sold_per_day=100), book, min_margin=0.05, hold_days=3, market_share=0.1)
-    assert p.units == 30  # 100/day * 3 days * 10%
+# Shimmersiren-like order book (copper): a cheap block, a mid block, thin levels above.
+SHIMMER = [(67_100, 6_554), (67_300, 1_931), (77_400, 489), (79_800, 1_741), (80_000, 2_084),
+           (86_800, 73), (88_300, 855), (89_900, 174), (93_000, 20_000)]
 
 
-def test_huge_cheap_supply_is_not_a_flip():
-    # everything is cheap: the market price simply is lower than our fair value
-    book = [(5_000, 1_000_000)]
-    assert plan_item(sig(sold_per_day=100), book, min_margin=0.05, hold_days=3, market_share=0.1) is None
+def test_ladder_queues_behind_cheaper_listings():
+    # we hold the cheap block; ~4.3k units at 7.74-8.00 g remain in front of anything above 8 g
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=[(1.0, [(70_000, 200)])] * 3)
+    rem = remove_cheapest(SHIMMER, 8_485)
+    lad = build_ladder(m, rem, 8_485, 67_300, fair=92_900, hold_days=3)
+    first = lad.tranches[0]
+    # highest price whose queue (others ahead + itself) drains within the first 6 h bucket
+    assert first.hours <= 6.0 + 1e-9
+    assert first.ahead == 489 + 1_741       # the 7.74-7.98 g listings still in front of it
+    assert first.price == 79_900
+    assert all(b.price > a.price for a, b in zip(lad.tranches, lad.tranches[1:]))
+    # every tranche above 8 g has the 4.3k cheaper units (plus our own cheaper tranches) ahead
+    assert all(t.ahead >= 4_314 for t in lad.tranches if t.price > 80_000)
+    assert lad.quick_exit_price == 77_300
+    assert sum(t.qty for t in lad.tranches) == 8_485
+
+
+def test_inflow_is_robust_to_a_one_off_dump():
+    # three hourly pairs; one has a 6.5k dump below the price
+    pairs = [(1.0, [(70_000, 6_500)]), (1.0, [(70_000, 300)]), (1.0, [(70_000, 200)])]
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=pairs)
+    assert m.inflow_below(90_000) == 300          # median, not the mean (2333)
+    assert m.drain(90_000) == 600
+
+
+def test_inflow_blends_with_prior_when_few_pairs():
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=[(1.0, [(70_000, 6_500)])])
+    # (6500 + 0.25*900*6) / (1 + 6)
+    assert abs(m.inflow_below(90_000) - (6_500 + 1_350) / 7) < 1e-9
+
+
+def test_bought_listings_are_not_competition():
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=[(1.0, [(67_100, 6_554)])] * 3,
+               ignore_inflow_upto=67_400)
+    assert m.inflow_below(90_000) == 0
+
+
+def test_best_buy_compares_depths():
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=[(1.0, [(70_000, 200)])] * 3)
+    plan = best_buy(m, fair=92_900, min_margin=0.05, hold_days=3, max_units=12_000, max_spend=1e12)
+    assert plan is not None
+    assert plan.roi >= 0.05
+    # it never pays more than what can be sold with the margin at fair value
+    assert plan.top_price <= 0.95 * 92_900 / 1.05
+
+
+def test_no_flip_when_market_is_simply_lower():
+    book = [(50_000, 1_000_000)]
+    m = Market(book=book, demand_per_hour=100, inflow_pairs=[(1.0, [(49_000, 100)])] * 3)
+    assert best_buy(m, fair=100_000, min_margin=0.05, hold_days=3, max_units=1_000, max_spend=1e12) is None
