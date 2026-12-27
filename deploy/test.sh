@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Run the unit tests in the container image on the server: deploy/test.sh [ssh-host]
+set -euo pipefail
+HOST="${1:-wow-ah}"
+rsync -a --delete --exclude .git --exclude bench --exclude '__pycache__' ./ "$HOST:wow-ah-advisor/"
+ssh "$HOST" 'bash -s' <<'REMOTE'
+set -euo pipefail
+cd ~/wow-ah-advisor
+podman build -q -t localhost/wow-ah:test . >/dev/null
+podman run --rm --entrypoint sh -v ./tests:/app/tests:ro localhost/wow-ah:test \
+  -c "pip install -q --root-user-action=ignore pytest >/dev/null 2>&1; python -m pytest -q /app/tests"
+podman rmi -f localhost/wow-ah:test >/dev/null
+REMOTE
