@@ -91,3 +91,14 @@ def test_no_flip_when_market_is_simply_lower():
     book = [(50_000, 1_000_000)]
     m = Market(book=book, demand_per_hour=100, inflow_pairs=[(1.0, [(49_000, 100)])] * 3)
     assert best_buy(m, fair=100_000, min_margin=0.05, hold_days=3, max_units=1_000, max_spend=1e12) is None
+
+
+def test_expansion_parse():
+    import pytest
+    from wow_ah import expansions as exps
+    assert exps.parse(["Midnight"]) == {11}
+    assert exps.parse(["tww", "DF", 8, "The War Within"]) == {10, 9, 8}
+    assert exps.parse(["war within", "Mists of Pandaria"]) == {10, 4}
+    assert exps.parse(["current"], current=11) == {11}
+    with pytest.raises(ValueError):
+        exps.parse(["Narnia"])

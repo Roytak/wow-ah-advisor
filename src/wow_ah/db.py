@@ -95,6 +95,10 @@ create table if not exists kv (
     k varchar primary key,
     v varchar
 );
+create table if not exists item_expansion (
+    item_id integer primary key,
+    expansion_id integer not null      -- ItemSparse.ExpansionID: 11 = Midnight, <0 = unset
+);
 create sequence if not exists purchase_seq;
 create table if not exists purchases (
     id integer primary key default nextval('purchase_seq'),

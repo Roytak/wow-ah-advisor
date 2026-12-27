@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from . import blizzard, config, db, scoring, tsm, undermine
+from . import blizzard, config, db, expansions, scoring, tsm, undermine
 
 log = logging.getLogger("wow_ah")
 
@@ -19,11 +19,12 @@ JOBS = {
     "items": (blizzard.collect_item_metadata, 30 * 60),
     "undermine": (undermine.backfill, 60 * 60),
     "prune": (blizzard.prune_raw, 24 * 60 * 60),
+    "expansions": (expansions.collect, 6 * 60 * 60),
 }
 # long-running, network-bound jobs get their own thread so they never delay snapshots
 LANES = {
     "main": ["commodities", "tsm_commodities", "tsm_region", "prune"],
-    "background": ["items", "undermine"],
+    "background": ["items", "expansions", "undermine"],
 }
 
 
@@ -76,6 +77,7 @@ def main() -> None:
     b = sub.add_parser("buy", help="print a buy list")
     b.add_argument("budget_gold", type=float)
     b.add_argument("--min-margin", type=float, default=0.05)
+    b.add_argument("--expansion", action="append", help="e.g. midnight, tww (repeatable)")
     args = p.parse_args()
 
     config.setup_logging()
@@ -89,5 +91,6 @@ def main() -> None:
         run_job(args.job)
     elif args.cmd == "buy":
         with db.connect(read_only=True) as con:
-            json.dump(scoring.buy_list(con, args.budget_gold, args.min_margin), sys.stdout, indent=2, default=str)
+            json.dump(scoring.buy_list(con, args.budget_gold, args.min_margin,
+                                       expansions=args.expansion), sys.stdout, indent=2, default=str)
             print()

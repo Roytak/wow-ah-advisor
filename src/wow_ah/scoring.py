@@ -20,6 +20,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import config
+from . import expansions as exps
 from .market import TICK, Ladder, Market, best_buy, build_ladder, remove_cheapest
 
 FEE = config.AH_CUT
@@ -59,6 +60,7 @@ class Signals:
     n30: int
     own_m7: float | None
     own_n: int
+    expansion_id: int | None = None
     fair_inputs: dict = field(default_factory=dict)
 
     def fair_value(self) -> float | None:
@@ -121,9 +123,11 @@ own_recent as (
 )
 select l.item_id, coalesce(i.name, tc.name, tr.name) name, i.class_id, i.class_name, i.subclass_name,
        tr.avg_sale_price, tr.sold_per_day, tr.sale_rate, tc.market_value, tc.historical,
-       s.m30, s.m7, s.m3, s.m4_14, s.vol30, coalesce(s.n30, 0), o.own_m7, coalesce(o.own_n, 0)
+       s.m30, s.m7, s.m3, s.m4_14, s.vol30, coalesce(s.n30, 0), o.own_m7, coalesce(o.own_n, 0),
+       e.expansion_id
 from latest l
 left join items i using (item_id)
+left join item_expansion e using (item_id)
 left join tsm_commodities tc using (item_id)
 left join tsm_region tr using (item_id)
 left join stats s using (item_id)
@@ -307,10 +311,18 @@ def _wanted(sig: Signals, want: set[str] | None) -> bool:
 def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float = 3.0,
              max_items: int = 6, max_share_per_item: float = 0.4, market_share: float = 0.15,
              categories: list[str] | None = None, exclude_item_ids: list[int] | None = None,
-             min_profit_gold: float | None = None) -> dict:
+             min_profit_gold: float | None = None, expansions: list[str | int] | None = None) -> dict:
     snap = latest_snapshot(con)
     if not snap:
         return {"error": "no auction snapshot collected yet"}
+    exp_ids = None
+    if expansions:
+        try:
+            exp_ids = exps.parse(expansions, exps.current_expansion(con))
+        except ValueError as e:
+            return {"error": str(e)}
+        if not con.execute("select count(*) from item_expansion").fetchone()[0]:
+            return {"error": "expansion data not collected yet (job 'expansions')"}
     snap_ts, raw_file = snap
     budget = budget_gold * CPG
     cap = budget * max_share_per_item
@@ -323,6 +335,8 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
     pre = []
     for item_id, sig in signals.items():
         if item_id in exclude or not _wanted(sig, want):
+            continue
+        if exp_ids is not None and sig.expansion_id not in exp_ids:
             continue
         fair, book = sig.fair_value(), books.get(item_id)
         if not fair or not book or not sig.sold_per_day:
@@ -367,6 +381,7 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
             "item_id": sig.item_id,
             "name": sig.name,
             "category": " / ".join(x for x in (sig.class_name, sig.subclass_name) if x),
+            "expansion": exps.name(sig.expansion_id),
             "buy": {
                 "quantity": plan.units,
                 "buy_up_to_each_g": gold(plan.top_price),
@@ -398,6 +413,7 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
         "assumptions": {
             "min_net_margin_after_ah_cut": min_margin,
             "hold_days": hold_days,
+            "expansions": sorted(exps.name(e) or str(e) for e in exp_ids) if exp_ids else "all",
             "max_share_of_budget_per_item": max_share_per_item,
             "max_units_vs_region_daily_sales": f"{market_share:.0%} of sold/day x hold_days",
             "ah_cut": FEE,
@@ -540,6 +556,7 @@ def item_report(con, item_id: int) -> dict:
         "item_id": item_id,
         "name": sig.name if sig else None,
         "category": " / ".join(x for x in ((sig.class_name, sig.subclass_name) if sig else ()) if x),
+        "expansion": exps.name(sig.expansion_id) if sig else None,
         "snapshot_utc": snap[0].isoformat() if snap else None,
         "listed_total_qty": sum(q for _, q in book),
         "order_book_lowest_levels": levels,
