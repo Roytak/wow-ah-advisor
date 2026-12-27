@@ -1,0 +1,19 @@
+# Podman Quadlet: install to ~/.config/containers/systemd/ then `systemctl --user daemon-reload`
+[Unit]
+Description=WoW AH advisor collector
+After=network-online.target
+
+[Container]
+ContainerName=wow-ah
+Image=localhost/wow-ah:latest
+Exec=serve
+Volume=%h/wow-ah-data:/data
+Volume=%h/.config/wow-ah/secrets:/run/secrets/wow-ah:ro
+Environment=TZ=UTC
+
+[Service]
+Restart=always
+TimeoutStopSec=60
+
+[Install]
+WantedBy=default.target
