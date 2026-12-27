@@ -95,10 +95,24 @@ def test_no_flip_when_market_is_simply_lower():
 
 def test_expansion_parse():
     import pytest
-    from wow_ah import expansions as exps
+    from wow_ah import gamedata as exps
     assert exps.parse(["Midnight"]) == {11}
     assert exps.parse(["tww", "DF", 8, "The War Within"]) == {10, 9, 8}
     assert exps.parse(["war within", "Mists of Pandaria"]) == {10, 4}
     assert exps.parse(["current"], current=11) == {11}
     with pytest.raises(ValueError):
         exps.parse(["Narnia"])
+
+
+def test_crafting_quality():
+    from wow_ah import gamedata as gd
+    assert gd.quality_label(2, 2) == "R2 of 2 (gold)"
+    assert gd.quality_label(1, 3) == "R1 of 3 (bronze)"
+    assert gd.quality_label(None, None) is None
+    assert gd.quality_matches(2, 2, ["gold"]) and gd.quality_matches(3, 3, ["top"])
+    assert gd.quality_matches(1, 2, ["silver"]) and gd.quality_matches(2, 3, ["silver"])
+    assert gd.quality_matches(2, 2, ["R2"]) and gd.quality_matches(1, 2, [1])
+    assert not gd.quality_matches(1, 2, ["gold"]) and not gd.quality_matches(None, None, ["1"])
+    assert gd.split_rank("Arcanoweave R2") == ("Arcanoweave", "2")
+    assert gd.split_rank("gold Refulgent Copper Ore") == ("Refulgent Copper Ore", "gold")
+    assert gd.split_rank("Null Voidfish") == ("Null Voidfish", None)

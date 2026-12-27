@@ -3,12 +3,15 @@
 DuckDB allows one read-write process OR many read-only processes per file. The
 collector and the MCP server are separate processes, so every user opens the
 database briefly, does its work and closes it; a locked database is retried.
+Within one process (the collector's job threads) connections are serialized: DuckDB
+refuses a read-only and a read-write connection to the same file at the same time.
 """
 import contextlib
 import csv
 import logging
 import os
 import tempfile
+import threading
 import time
 
 import duckdb
@@ -16,6 +19,8 @@ import duckdb
 from . import config
 
 log = logging.getLogger(__name__)
+
+_in_process = threading.RLock()
 
 SCHEMA = """
 create table if not exists snapshots (
@@ -99,6 +104,11 @@ create table if not exists item_expansion (
     item_id integer primary key,
     expansion_id integer not null      -- ItemSparse.ExpansionID: 11 = Midnight, <0 = unset
 );
+create table if not exists item_quality (
+    item_id integer primary key,
+    rank integer not null,             -- crafting quality: 1 = lowest
+    ranks integer not null             -- 2 (Midnight: silver/gold) or 3 (DF/TWW)
+);
 create sequence if not exists purchase_seq;
 create table if not exists purchases (
     id integer primary key default nextval('purchase_seq'),
@@ -114,29 +124,30 @@ create table if not exists purchases (
 @contextlib.contextmanager
 def connect(read_only: bool = False, timeout: float = 90.0):
     """Open the database, retrying while another process holds the lock."""
-    config.DATA_DIR.mkdir(parents=True, exist_ok=True)
-    if read_only and not config.DB_PATH.exists():
-        with connect(read_only=False):
-            pass
-    deadline = time.monotonic() + timeout
-    delay = 0.2
-    while True:
+    with _in_process:
+        config.DATA_DIR.mkdir(parents=True, exist_ok=True)
+        if read_only and not config.DB_PATH.exists():
+            with connect(read_only=False):
+                pass
+        deadline = time.monotonic() + timeout
+        delay = 0.2
+        while True:
+            try:
+                con = duckdb.connect(str(config.DB_PATH), read_only=read_only)
+                break
+            except duckdb.IOException as e:
+                if "lock" not in str(e).lower() or time.monotonic() > deadline:
+                    raise
+                time.sleep(delay)
+                delay = min(delay * 1.5, 2.0)
         try:
-            con = duckdb.connect(str(config.DB_PATH), read_only=read_only)
-            break
-        except duckdb.IOException as e:
-            if "lock" not in str(e).lower() or time.monotonic() > deadline:
-                raise
-            time.sleep(delay)
-            delay = min(delay * 1.5, 2.0)
-    try:
-        con.execute("set TimeZone = 'UTC'")
-        con.execute("set memory_limit = '2GB'")
-        if not read_only:
-            con.execute(SCHEMA)
-        yield con
-    finally:
-        con.close()
+            con.execute("set TimeZone = 'UTC'")
+            con.execute("set memory_limit = '2GB'")
+            if not read_only:
+                con.execute(SCHEMA)
+            yield con
+        finally:
+            con.close()
 
 
 def kv_get(con, key: str, default: str | None = None) -> str | None:

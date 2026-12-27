@@ -41,6 +41,7 @@ def buy_list(
     exclude_item_ids: list[int] | None = None,
     min_profit_gold: float | None = None,
     expansions: list[str] | None = None,
+    quality: list[str] | None = None,
 ) -> dict:
     """Rank commodities to buy now for flipping, within a gold budget.
 
@@ -57,11 +58,15 @@ def buy_list(
     default is consumables, tradeskill reagents, gems and enhancements.
     expansions: optional expansion filter by name, alias or ID, e.g. ["Midnight"],
     ["tww", "df"], ["current"] (newest expansion). Default: all expansions.
+    quality: optional crafting-quality filter: ranks ["1"], ["2"] or ["gold"] (highest rank),
+    ["silver"], ["bronze"]. Midnight reagents have 2 ranks (R1 silver, R2 gold), Dragonflight
+    and The War Within 3. Each rank is its own item; names carry it ("Arcanoweave R2").
     """
     with db.connect(read_only=True) as con:
         return scoring.buy_list(
             con, budget_gold, min_margin, hold_days, max_items, max_share_per_item,
             market_share, categories, exclude_item_ids, min_profit_gold, expansions,
+            quality,
         )
 
 
@@ -172,7 +177,8 @@ def query_sql(sql: str, limit: int = 200) -> dict:
     """Read-only DuckDB SQL over the collected data. Tables: snapshots, commodity_hourly
     (item_id, snapshot_ts, min_price, total_qty, listings, price_p10; prices in copper),
     commodity_sold_est, items, tsm_commodities, tsm_region, tsm_region_hist, um_daily
-    (item_id, day, price, quantity), purchases, item_expansion (item_id, expansion_id:
+    (item_id, day, price, quantity), purchases, item_quality (item_id, rank, ranks),
+    item_expansion (item_id, expansion_id:
     0 Classic ... 9 Dragonflight, 10 The War Within, 11 Midnight, 12 The Last Titan; <0 unset). 1 gold = 10000 copper."""
     if not _READ_ONLY.match(sql):
         return {"error": "only read-only queries (SELECT/WITH/DESCRIBE/SHOW/SUMMARIZE)"}

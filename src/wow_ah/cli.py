@@ -7,7 +7,7 @@ import sys
 import threading
 import time
 
-from . import blizzard, config, db, expansions, scoring, tsm, undermine
+from . import blizzard, config, db, gamedata, scoring, tsm, undermine
 
 log = logging.getLogger("wow_ah")
 
@@ -19,12 +19,12 @@ JOBS = {
     "items": (blizzard.collect_item_metadata, 30 * 60),
     "undermine": (undermine.backfill, 60 * 60),
     "prune": (blizzard.prune_raw, 24 * 60 * 60),
-    "expansions": (expansions.collect, 6 * 60 * 60),
+    "gamedata": (gamedata.collect, 6 * 60 * 60),
 }
 # long-running, network-bound jobs get their own thread so they never delay snapshots
 LANES = {
     "main": ["commodities", "tsm_commodities", "tsm_region", "prune"],
-    "background": ["items", "expansions", "undermine"],
+    "background": ["items", "gamedata", "undermine"],
 }
 
 
@@ -78,6 +78,7 @@ def main() -> None:
     b.add_argument("budget_gold", type=float)
     b.add_argument("--min-margin", type=float, default=0.05)
     b.add_argument("--expansion", action="append", help="e.g. midnight, tww (repeatable)")
+    b.add_argument("--quality", action="append", help="crafting rank: 1, 2, gold, silver (repeatable)")
     args = p.parse_args()
 
     config.setup_logging()
@@ -92,5 +93,5 @@ def main() -> None:
     elif args.cmd == "buy":
         with db.connect(read_only=True) as con:
             json.dump(scoring.buy_list(con, args.budget_gold, args.min_margin,
-                                       expansions=args.expansion), sys.stdout, indent=2, default=str)
+                                       expansions=args.expansion, quality=args.quality), sys.stdout, indent=2, default=str)
             print()
