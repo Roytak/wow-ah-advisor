@@ -118,6 +118,52 @@ create table if not exists purchases (
     unit_price bigint not null,        -- copper
     note varchar
 );
+create sequence if not exists sale_seq;
+create table if not exists sales (         -- sales logged by hand (log_sale)
+    id integer primary key default nextval('sale_seq'),
+    ts timestamptz not null default now(),
+    item_id integer not null,
+    quantity bigint not null,
+    unit_price bigint not null,        -- copper, before the AH cut
+    note varchar
+);
+-- Journalator addon log (trades.py), imported from the Mac with tools/sync_trades.sh.
+-- ext_key is a hash of the record: re-importing the whole log is idempotent.
+create table if not exists journal_invoices (
+    ext_key varchar primary key,
+    ts timestamptz not null,           -- when the AH mail was collected
+    character varchar,
+    realm varchar,
+    kind varchar not null,             -- buyer | seller
+    item_id integer,                   -- sale mails only name the item: resolved on import, null if unknown
+    item_name varchar,
+    quantity bigint not null,
+    value bigint not null,             -- copper, total for `quantity`, before the AH cut
+    deposit bigint,                    -- seller: deposit refunded
+    consignment bigint,                -- seller: AH cut
+    player varchar                     -- the other party
+);
+create table if not exists journal_postings (
+    ext_key varchar primary key,
+    ts timestamptz not null,
+    character varchar,
+    realm varchar,
+    item_id integer,
+    item_name varchar,
+    quantity bigint not null,
+    unit_price bigint,                 -- copper
+    deposit bigint
+);
+create table if not exists journal_failures (
+    ext_key varchar primary key,
+    ts timestamptz not null,           -- when the returned items were collected
+    character varchar,
+    realm varchar,
+    item_id integer,
+    item_name varchar,
+    quantity bigint not null,
+    kind varchar                       -- cancelled | expired
+);
 """
 
 

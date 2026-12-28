@@ -1,5 +1,6 @@
-"""Entry point: `wow-ah serve | mcp | run <job> | buy <gold>`."""
+"""Entry point: `wow-ah serve | mcp | run <job> | buy <gold> | import-trades`."""
 import argparse
+import datetime as dt
 import json
 import logging
 import signal
@@ -7,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import blizzard, config, db, gamedata, scoring, tsm, undermine
+from . import blizzard, config, db, gamedata, scoring, trades, tsm, undermine
 
 log = logging.getLogger("wow_ah")
 
@@ -79,6 +80,8 @@ def main() -> None:
     b.add_argument("--min-margin", type=float, default=0.05)
     b.add_argument("--expansion", action="append", help="e.g. midnight, tww (repeatable)")
     b.add_argument("--quality", action="append", help="crafting rank: 1, 2, gold, silver (repeatable)")
+    t = sub.add_parser("import-trades", help="import a journalator.py payload (JSON on stdin)")
+    t.add_argument("--since", help="ignore Journalator trades before this ISO time (UTC if no offset); kept for later imports")
     args = p.parse_args()
 
     config.setup_logging()
@@ -90,6 +93,16 @@ def main() -> None:
         mcp_main()
     elif args.cmd == "run":
         run_job(args.job)
+    elif args.cmd == "import-trades":
+        payload = json.load(sys.stdin)
+        with db.connect() as con:
+            if args.since:
+                since = dt.datetime.fromisoformat(args.since)
+                trades.set_since(con, since if since.tzinfo else since.replace(tzinfo=dt.timezone.utc))
+            result = trades.import_journalator(con, payload)
+            result["since_utc"] = (s := trades.get_since(con)) and s.isoformat()
+        json.dump(result, sys.stdout)
+        print()
     elif args.cmd == "buy":
         with db.connect(read_only=True) as con:
             json.dump(scoring.buy_list(con, args.budget_gold, args.min_margin,

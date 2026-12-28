@@ -6,7 +6,7 @@ import re
 
 from mcp.server import MCPServer
 
-from . import db, scoring
+from . import db, scoring, trades
 from .scoring import gold
 
 mcp = MCPServer(
@@ -126,7 +126,9 @@ def status() -> dict:
 
 @mcp.tool()
 def log_purchase(item: str, quantity: int, unit_price_gold: float, note: str | None = None) -> dict:
-    """Record a purchase you made (for holdings / profit tracking)."""
+    """Record a purchase by hand (for holdings / profit tracking). Only for buys the
+    Journalator import does not have (mail not collected yet, or before it was
+    installed), or they count twice."""
     with db.connect() as con:
         item_id, err = _resolve(con, item)
         if err:
@@ -139,34 +141,69 @@ def log_purchase(item: str, quantity: int, unit_price_gold: float, note: str | N
 
 
 @mcp.tool()
+def log_sale(item: str, quantity: int, unit_price_gold: float, note: str | None = None) -> dict:
+    """Record a sale by hand: unit price before the 5% AH cut. Only for sales the
+    Journalator import does not have (e.g. before it was installed), or they count twice."""
+    with db.connect() as con:
+        item_id, err = _resolve(con, item)
+        if err:
+            return err
+        con.execute(
+            "insert into sales (item_id, quantity, unit_price, note) values (?, ?, ?, ?)",
+            [item_id, quantity, round(unit_price_gold * scoring.CPG), note],
+        )
+        return {"ok": True, "item_id": item_id, "quantity": quantity, "unit_price_g": unit_price_gold}
+
+
+@mcp.tool()
 def holdings() -> dict:
-    """Logged purchases per item with a current sell ladder for each."""
+    """What you still hold, with a current sell ladder each, plus realized profit.
+
+    Combines hand-logged purchases/sales (log_purchase / log_sale) with the imported
+    Journalator log (synced from the Mac by tools/sync_trades.sh; buys and sales appear
+    once their AH mail is collected). Open = bought - sold at average cost. Each open
+    item also lists your recent postings from Journalator. sell_plan assumes your units
+    are not listed yet: your own listings in the snapshot count as competition.
+    """
     with db.connect(read_only=True) as con:
         snap = scoring.latest_snapshot(con)
-        rows = con.execute(
+        pos = trades.positions(con)
+        since = pos["since"] or dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+        # highest unit price paid after the snapshot: the snapshot still lists what was bought
+        after_snap = dict(con.execute(
             """
-            select item_id, sum(quantity), sum(quantity * unit_price) / sum(quantity),
-                   min(ts), max(ts), max(unit_price) filter (where ts > ?)
-            from purchases group by 1 order by 1
+            select item_id, max(unit) from (
+              select item_id, ts, unit_price as unit from purchases
+              union all
+              select item_id, ts, value / quantity from journal_invoices
+              where kind = 'buyer' and item_id is not null and ts >= $2
+            ) where ts > $1 group by 1
             """,
-            [snap[0] if snap else None],
-        ).fetchall()
+            [snap[0] if snap else None, since],
+        ).fetchall()) if snap else {}
         out = []
-        for item_id, qty, avg, first, last, max_paid_after_snap in rows:
-            # purchases after the snapshot: the snapshot still lists what was bought
+        for it in pos["items"]:
+            if not it["open"]:
+                continue
+            item_id, avg = it["item_id"], it["avg_cost_c"]
+            paid = after_snap.get(item_id)
             plan = scoring.sell_plan(
-                con, item_id, int(qty), avg / scoring.CPG,
-                max_price_paid_gold=max_paid_after_snap / scoring.CPG if max_paid_after_snap else None,
+                con, item_id, it["open"], avg / scoring.CPG,
+                max_price_paid_gold=paid / scoring.CPG if paid else None,
             ) if snap else {}
             out.append({
                 "item_id": item_id,
-                "quantity": int(qty),
+                "name": it["name"],
+                "quantity": it["open"],
+                "bought": it["bought"],
+                "sold": it["sold"],
                 "avg_cost_g": gold(avg),
-                "first_bought_utc": first.isoformat(),
-                "last_bought_utc": last.isoformat(),
+                "first_bought_utc": it["first_buy"].isoformat() if it["first_buy"] else None,
+                "last_bought_utc": it["last_buy"].isoformat() if it["last_buy"] else None,
+                "recent_postings": trades.recent_postings(con, item_id, it["first_buy"]),
                 "sell_plan": plan,
             })
-        return {"holdings": out}
+        return {"holdings": out} | trades.summary(con)
 
 
 _READ_ONLY = re.compile(r"^\s*(with|select|describe|show|summarize|from)\b", re.I)
@@ -177,7 +214,9 @@ def query_sql(sql: str, limit: int = 200) -> dict:
     """Read-only DuckDB SQL over the collected data. Tables: snapshots, commodity_hourly
     (item_id, snapshot_ts, min_price, total_qty, listings, price_p10; prices in copper),
     commodity_sold_est, items, tsm_commodities, tsm_region, tsm_region_hist, um_daily
-    (item_id, day, price, quantity), purchases, item_quality (item_id, rank, ranks),
+    (item_id, day, price, quantity), purchases, sales (hand-logged), journal_invoices
+    (Journalator AH buys/sales: kind buyer|seller, value total, consignment = AH cut),
+    journal_postings, journal_failures, item_quality (item_id, rank, ranks),
     item_expansion (item_id, expansion_id:
     0 Classic ... 9 Dragonflight, 10 The War Within, 11 Midnight, 12 The Last Titan; <0 unset). 1 gold = 10000 copper."""
     if not _READ_ONLY.match(sql):

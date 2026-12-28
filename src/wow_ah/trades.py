@@ -1,0 +1,215 @@
+"""Own trades: Journalator import, hand-logged purchases/sales, open positions and realized profit.
+
+Sources, combined per item:
+- buys: `purchases` (log_purchase) + Journalator buyer invoices
+- sales: `sales` (log_sale) + Journalator seller invoices
+
+Journalator rows older than kv `trades_since` are ignored (test buys, trades already
+logged by hand before Journalator was installed). Positions use average cost: open =
+bought - sold, realized = net proceeds - sold units x average buy price.
+"""
+from __future__ import annotations
+
+import datetime as dt
+
+from . import config, db
+
+CPG = config.COPPER_PER_GOLD
+SINCE_KEY = "trades_since"
+
+
+def _g(copper) -> float | None:
+    return None if copper is None else round(copper / CPG, 2)
+
+
+def set_since(con, since: dt.datetime) -> None:
+    db.kv_set(con, SINCE_KEY, since.astimezone(dt.timezone.utc).isoformat())
+
+
+def get_since(con) -> dt.datetime | None:
+    v = db.kv_get(con, SINCE_KEY)
+    return dt.datetime.fromisoformat(v) if v else None
+
+
+def _count(con, table: str) -> int:
+    return con.execute(f"select count(*) from {table}").fetchone()[0]
+
+
+def _insert(con, sql: str, rows: list) -> None:
+    if rows:  # executemany rejects an empty parameter list
+        con.executemany(sql, rows)
+
+
+def import_journalator(con, payload: dict) -> dict:
+    """Store a `journalator.py` payload; already known records are skipped."""
+    before = {t: _count(con, t) for t in ("journal_invoices", "journal_postings", "journal_failures")}
+    _insert(con,
+        """insert or ignore into journal_invoices
+           values (?, to_timestamp(?), ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+        [[r["key"], r["time"], r["character"], r["realm"], r["type"], r["item_id"], r["item_name"],
+          r["count"], r["value"], r["deposit"], r["consignment"], r["player"]]
+         for r in payload.get("invoices", [])],
+    )
+    _insert(con,
+        "insert or ignore into journal_postings values (?, to_timestamp(?), ?, ?, ?, ?, ?, ?, ?)",
+        [[r["key"], r["time"], r["character"], r["realm"], r["item_id"], r["item_name"],
+          r["count"], r["unit_price"], r["deposit"]]
+         for r in payload.get("postings", [])],
+    )
+    _insert(con,
+        "insert or ignore into journal_failures values (?, to_timestamp(?), ?, ?, ?, ?, ?, ?)",
+        [[r["key"], r["time"], r["character"], r["realm"], r["item_id"], r["item_name"],
+          r["count"], r["type"]]
+         for r in payload.get("failures", [])],
+    )
+    resolved = resolve_sales(con)
+    out = {f"new_{t.removeprefix('journal_')}": _count(con, t) - n for t, n in before.items()}
+    unresolved = con.execute(
+        "select count(*) from journal_invoices where kind = 'seller' and item_id is null"
+    ).fetchone()[0]
+    return out | {"sales_resolved_now": resolved, "sales_unresolved": unresolved}
+
+
+def resolve_sales(con) -> int:
+    """Give sale invoices an item ID. Sale mails only carry the item name, and crafting
+    ranks share a name, so try in order: the latest own posting or returned auction of that
+    name by the same character, the one item of that name we bought, the one item of that
+    name in `items`."""
+    rows = con.execute(
+        "select ext_key, ts, character, item_name from journal_invoices "
+        "where kind = 'seller' and item_id is null"
+    ).fetchall()
+    done = 0
+    for key, ts, character, name in rows:
+        hit = con.execute(
+            """
+            select item_id from (
+              select item_id, ts from journal_postings
+              where item_name = $1 and character is not distinct from $2 and item_id is not null and ts <= $3
+              union all
+              select item_id, ts from journal_failures
+              where item_name = $1 and character is not distinct from $2 and item_id is not null and ts <= $3
+            ) order by ts desc limit 1
+            """,
+            [name, character, ts],
+        ).fetchone()
+        if not hit:
+            ids = con.execute(
+                """
+                select distinct item_id from (
+                  select item_id from journal_invoices where kind = 'buyer' and item_name = $1 and item_id is not null
+                  union all
+                  select p.item_id from purchases p join items i using (item_id) where i.name = $1
+                )
+                """,
+                [name],
+            ).fetchall()
+            if len(ids) != 1:
+                ids = con.execute("select item_id from items where name = ?", [name]).fetchall()
+            hit = ids[0] if len(ids) == 1 else None
+        if hit:
+            con.execute("update journal_invoices set item_id = ? where ext_key = ?", [hit[0], key])
+            done += 1
+    return done
+
+
+def _trades_sql(since: dt.datetime | None) -> tuple[str, list]:
+    since = since or dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)
+    sql = """
+    with buys as (
+      select item_id, ts, quantity, quantity * unit_price as cost from purchases
+      union all
+      select item_id, ts, quantity, value from journal_invoices
+      where kind = 'buyer' and item_id is not null and ts >= $1
+    ), sells as (
+      select item_id, ts, quantity, quantity * unit_price as gross,
+             round(quantity * unit_price * $2) as cut from sales
+      union all
+      select item_id, ts, quantity, value, coalesce(consignment, 0) from journal_invoices
+      where kind = 'seller' and item_id is not null and ts >= $1
+    ), b as (
+      select item_id, sum(quantity) bq, sum(cost) bc, min(ts) first_buy, max(ts) last_buy
+      from buys group by 1
+    ), s as (
+      select item_id, sum(quantity) sq, sum(gross) sg, sum(cut) sc, max(ts) last_sale
+      from sells group by 1
+    )
+    select item_id, coalesce(b.bq, 0), b.bc, b.first_buy, b.last_buy,
+           coalesce(s.sq, 0), coalesce(s.sg, 0), coalesce(s.sc, 0), s.last_sale,
+           coalesce(nullif(i.name, ''), '?') || coalesce(' R' || q.rank, '')
+    from b full join s using (item_id)
+    left join items i using (item_id)
+    left join item_quality q using (item_id)
+    order by item_id
+    """
+    return sql, [since, config.AH_CUT]
+
+
+def positions(con) -> dict:
+    """Per item: bought, sold, open quantity at average cost, realized profit."""
+    since = get_since(con)
+    sql, params = _trades_sql(since)
+    items = []
+    for (item_id, bq, bc, first_buy, last_buy, sq, sg, sc, last_sale, name) in con.execute(sql, params).fetchall():
+        avg = bc / bq if bq else None
+        matched = min(sq, bq)
+        net = sg - sc
+        realized = (net * matched / sq - matched * avg) if matched else 0.0
+        items.append({
+            "item_id": item_id,
+            "name": name,
+            "bought": int(bq),
+            "avg_cost_c": avg,
+            "sold": int(sq),
+            "sold_net_c": net,
+            "open": int(max(bq - sq, 0)),
+            "realized_c": realized,
+            # sold more than we logged buying (crafted, farmed, bought before logging)
+            "sold_without_buy": int(max(sq - bq, 0)),
+            "sold_without_buy_net_c": net * (sq - bq) / sq if sq > bq else 0.0,
+            "first_buy": first_buy,
+            "last_buy": last_buy,
+            "last_sale": last_sale,
+        })
+    unresolved = con.execute(
+        """select ts, character, item_name, quantity, value, consignment from journal_invoices
+           where kind = 'seller' and item_id is null and ts >= ? order by ts""",
+        [since or dt.datetime(1970, 1, 1, tzinfo=dt.timezone.utc)],
+    ).fetchall()
+    return {"since": since, "items": items, "unresolved_sales": unresolved}
+
+
+def recent_postings(con, item_id: int, after: dt.datetime | None, limit: int = 10) -> list[dict]:
+    rows = con.execute(
+        """select ts, character, quantity, unit_price from journal_postings
+           where item_id = ? and ts >= coalesce(?, '1970-01-01'::timestamptz)
+           order by ts desc limit ?""",
+        [item_id, after, limit],
+    ).fetchall()
+    return [{"utc": ts.isoformat(), "character": c, "quantity": int(q), "unit_price_g": _g(p)}
+            for ts, c, q, p in rows]
+
+
+def summary(con) -> dict:
+    """positions() in gold, for the MCP tools."""
+    pos = positions(con)
+    realized = []
+    for it in pos["items"]:
+        if it["sold"]:
+            realized.append({
+                "item_id": it["item_id"], "name": it["name"], "sold": it["sold"],
+                "sold_net_g": _g(it["sold_net_c"]), "realized_profit_g": _g(it["realized_c"]),
+                **({"sold_without_logged_buy": it["sold_without_buy"],
+                    "its_net_g": _g(it["sold_without_buy_net_c"])} if it["sold_without_buy"] else {}),
+                "last_sale_utc": it["last_sale"].isoformat() if it["last_sale"] else None,
+            })
+    return {
+        "journalator_since_utc": pos["since"].isoformat() if pos["since"] else None,
+        "realized": realized,
+        "realized_total_g": _g(sum(it["realized_c"] for it in pos["items"])),
+        "unresolved_sales": [
+            {"utc": ts.isoformat(), "character": c, "item_name": n, "quantity": int(q),
+             "net_g": _g(v - (cut or 0))}
+            for ts, c, n, q, v, cut in pos["unresolved_sales"]
+        ],
+    }
