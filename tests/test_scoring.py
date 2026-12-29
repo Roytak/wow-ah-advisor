@@ -1,3 +1,5 @@
+import pytest
+
 from wow_ah.market import Market, best_buy, build_ladder, remove_cheapest
 from wow_ah.scoring import Signals, buy_cost, units_for_spend
 
@@ -58,24 +60,37 @@ def test_ladder_queues_behind_cheaper_listings():
     assert sum(t.qty for t in lad.tranches) == 8_485
 
 
-def test_inflow_is_robust_to_a_one_off_dump():
-    # three hourly pairs; one has a 6.5k dump below the price
-    pairs = [(1.0, [(70_000, 6_500)]), (1.0, [(70_000, 300)]), (1.0, [(70_000, 200)])]
+def test_inflow_is_the_mean_net_rate_over_the_window():
+    # 48 hourly pairs: 200 units/h posted below the price, plus a one-off 6.5k dump
+    pairs = [(1.0, [(70_000, 200)])] * 47 + [(1.0, [(70_000, 6_700)])]
     m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=pairs)
-    assert m.inflow_below(90_000) == 300          # median, not the mean (2333)
-    assert m.drain(90_000) == 600
+    # (47*200 + 6700 + prior 0.25*900*6) / (48 + 6): the dump is diluted, not ignored
+    assert m.inflow_below(90_000) == pytest.approx((47 * 200 + 6_700 + 1_350) / 54)
+    assert m.inflow_below(70_000) == pytest.approx(1_350 / 54)  # nothing posted below 7 g
 
 
-def test_inflow_blends_with_prior_when_few_pairs():
-    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=[(1.0, [(70_000, 6_500)])])
-    # (6500 + 0.25*900*6) / (1 + 6)
-    assert abs(m.inflow_below(90_000) - (6_500 + 1_350) / 7) < 1e-9
+def test_periodic_walls_count_but_reposting_does_not():
+    # a seller posts a 20k wall below our price every 12 h ...
+    walls = [(1.0, [(70_000, 20_000, 0, 0)] if h % 12 == 0 else []) for h in range(48)]
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=walls, prior_hours=0)
+    assert m.inflow_below(90_000) == pytest.approx(4 * 20_000 / 48)
+    assert m.drain(90_000) == pytest.approx(0.1 * 900)  # floored: walls outpace demand
+    # ... but if each new wall replaces the cancelled previous one, only the first adds supply
+    repost = [(1.0, [(70_000, 20_000, 0, 20_000 if h else 0)] if h % 12 == 0 else []) for h in range(48)]
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=repost, prior_hours=0)
+    assert m.inflow_below(90_000) == pytest.approx(20_000 / 48)
+    # withdrawals never make the net rate negative
+    gone = [(1.0, [(70_000, 0, 0, 5_000)])] * 3
+    assert Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=gone, prior_hours=0).inflow_below(90_000) == 0
 
 
 def test_bought_listings_are_not_competition():
-    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=[(1.0, [(67_100, 6_554)])] * 3,
-               ignore_inflow_upto=67_400)
-    assert m.inflow_below(90_000) == 0
+    # 6.5k posted at 6.71 g in the window, 6k of them still listed: we buy those up to 6.74 g
+    pairs = [(1.0, [(67_100, 6_500, 6_000, 0)])] * 3
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=pairs, ignore_inflow_upto=67_400, prior_hours=0)
+    assert m.inflow_below(90_000) == pytest.approx(500)
+    m = Market(book=SHIMMER, demand_per_hour=900, inflow_pairs=pairs, prior_hours=0)
+    assert m.inflow_below(90_000) == pytest.approx(6_500)
 
 
 def test_best_buy_compares_depths():
@@ -116,3 +131,29 @@ def test_crafting_quality():
     assert gd.split_rank("Arcanoweave R2") == ("Arcanoweave", "2")
     assert gd.split_rank("gold Refulgent Copper Ore") == ("Refulgent Copper Ore", "gold")
     assert gd.split_rank("Null Voidfish") == ("Null Voidfish", None)
+
+
+def test_own_listings_are_not_bought_but_still_queue_ahead():
+    from wow_ah.market import merge_levels, subtract_levels
+    book = [(50_000, 100), (60_000, 50), (95_000, 500)]
+    own = [(60_000, 40)]
+    others = subtract_levels(book, own)
+    assert others == [(50_000, 100), (60_000, 10), (95_000, 500)]
+    assert merge_levels(remove_cheapest(others, 110), own) == [(60_000, 40), (95_000, 500)]
+    m = Market(book=others, demand_per_hour=100, inflow_pairs=[(1.0, [])] * 3)
+    plan = best_buy(m, fair=100_000, min_margin=0.05, hold_days=3, max_units=1e9, max_spend=1e12, own=own)
+    assert plan.units in (100, 110)  # never the 40 units we list ourselves
+    # every tranche above our 6 g listing has those 40 units ahead of it
+    assert all(t.ahead >= 40 for t in plan.ladder.tranches if t.price > 60_000)
+
+
+def test_a_partly_bought_fresh_wall_still_counts_as_competition():
+    # a 90k wall at 8.94 g was just posted (still listed); we can afford only 20k of it
+    book = [(89_400, 90_000), (99_700, 100)]
+    pairs = [(1.0, [(89_400, 90_000, 90_000, 0)])] + [(1.0, [])] * 47
+    m = Market(book=book, demand_per_hour=3_000, inflow_pairs=pairs)
+    plan = best_buy(m, fair=100_000, min_margin=0.05, hold_days=3, max_units=1e9, max_spend=20_000 * 89_400)
+    # 70k units stay ahead of a 9.99 g listing and the wall's posting rate is not ignored
+    assert plan is None or all(t.ahead >= 70_000 for t in plan.ladder.tranches if t.price > 89_400)
+    if plan:
+        assert plan.ladder.hours > (70_000 + plan.units) / (3_000 - 0)  # slower than demand alone

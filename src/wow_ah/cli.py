@@ -8,7 +8,7 @@ import sys
 import threading
 import time
 
-from . import blizzard, config, db, gamedata, scoring, trades, tsm, undermine
+from . import blizzard, config, db, gamedata, recs, scoring, trades, tsm, undermine
 
 log = logging.getLogger("wow_ah")
 
@@ -21,10 +21,13 @@ JOBS = {
     "undermine": (undermine.backfill, 60 * 60),
     "prune": (blizzard.prune_raw, 24 * 60 * 60),
     "gamedata": (gamedata.collect, 6 * 60 * 60),
+    "recs": (recs.finalize, 60 * 60),
+    # one-off maintenance, run by hand: wow-ah run rebuild_sold_est
+    "rebuild_sold_est": (blizzard.rebuild_sold_est, None),
 }
 # long-running, network-bound jobs get their own thread so they never delay snapshots
 LANES = {
-    "main": ["commodities", "tsm_commodities", "tsm_region", "prune"],
+    "main": ["commodities", "tsm_commodities", "tsm_region", "prune", "recs"],
     "background": ["items", "gamedata", "undermine"],
 }
 

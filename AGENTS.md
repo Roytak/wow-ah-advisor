@@ -7,10 +7,13 @@ the buy-list model.
 ## Layout
 
 - `src/wow_ah/`: collector jobs (`blizzard`, `tsm`, `undermine`, `gamedata`), model
-  (`scoring`, `market`), own trades (`trades`), MCP tools (`mcp_server`), CLI (`cli`).
+  (`scoring`, `market`), own trades (`trades`), recommendation journal (`recs`), MCP tools
+  (`mcp_server`), CLI (`cli`).
 - `src/wow_ah/journalator.py`: standard-library-only decoder for the Journalator
   addon's log. It runs on the Mac, not in the container.
 - `tools/sync_trades.sh`: Mac → server trade import.
+- `tools/gold.py`: current gold per character, guild bank and warband bank, read on the
+  Mac from the Syndicator addon (Baganator). Standard library only: `python3 -I tools/gold.py`.
 - `deploy/`: `deploy.sh` (rsync, build, restart), `test.sh` (tests in the container on the server).
 - `tests/`: pytest. Run with `deploy/test.sh`. DuckDB is not installed on the Mac. The
   decoder tests also run locally with plain `python3`.
@@ -22,6 +25,14 @@ the buy-list model.
   `create ... if not exists`. Avoid `ALTER` on tables that have keys.
 - DuckDB has one writer process at a time. Open connections briefly via `db.connect()`.
 - Don't commit data, secrets or personal trade logs.
+
+## Budget
+
+Unless the user names a budget, use **all the gold on the trading character** as
+`budget_gold`: the character in `journal_postings.character`, read with `tools/gold.py`.
+Don't count the other characters, the warband bank, the guild bank, or gold tied up in
+auctions. Syndicator writes the gold on `/reload` or logout, so check `file_mtime_utc` and
+say how old the figure is.
 
 ## Own trades (holdings and profit)
 

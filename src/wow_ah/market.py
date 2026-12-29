@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import bisect
 import math
-import statistics
 from dataclasses import dataclass, field, replace
 
 FEE = 0.05
@@ -28,45 +27,48 @@ MIN_DRAIN_FRACTION = 0.1
 class Market:
     book: list[tuple[int, int]]          # (unit_price, qty) ascending, aggregated by price
     demand_per_hour: float
-    # one entry per consecutive snapshot pair: (hours between them, new listings [(price, qty)])
-    inflow_pairs: list[tuple[float, list[tuple[int, int]]]] = field(default_factory=list)
-    ignore_inflow_upto: int = 0          # new listings at/below this price were bought by us
+    # one entry per consecutive snapshot pair: (hours between them, rows). A row is
+    # (price, new qty, new qty still listed in the latest snapshot, cancelled qty), or
+    # (price, new qty). Cancelled = vanished without being bought (cancelled or expired).
+    inflow_pairs: list[tuple[float, list[tuple]]] = field(default_factory=list)
+    ignore_inflow_upto: int = 0          # new listings at/below this price that are still listed: we buy them
     prior_fraction: float = 0.25         # prior: this share of demand gets undercut per hour
-    prior_hours: float = 6.0             # weight of the prior while few pairs exist
+    prior_hours: float = 6.0             # weight of the prior while few hours are measured
 
     def __post_init__(self):
-        self._pairs = []
-        for hours, rows in self.inflow_pairs:
-            rows = sorted((p, q) for p, q in rows if p > self.ignore_inflow_upto)
-            prices, cum, acc = [], [], 0
-            for p, q in rows:
-                acc += q
-                prices.append(p)
-                cum.append(acc)
-            self._pairs.append((hours, prices, cum))
+        net: dict[int, int] = {}
+        for _, rows in self.inflow_pairs:
+            for row in rows:
+                price, new, still, cancelled = (*row, 0, 0) if len(row) == 2 else row
+                if price <= self.ignore_inflow_upto:
+                    new -= still
+                net[price] = net.get(price, 0) + new - cancelled
+        self._hours = sum(h for h, _ in self.inflow_pairs)
+        self._prices, self._cum, acc = [], [], 0
+        for p in sorted(net):
+            acc += net[p]
+            self._prices.append(p)
+            self._cum.append(acc)
 
     @property
     def inflow_known(self) -> bool:
-        return bool(self._pairs)
+        return self._hours > 0
+
+    @property
+    def measured_hours(self) -> float:
+        return self._hours
 
     def inflow_below(self, price: int, floor: int | None = None) -> float:
-        """New units per hour that other sellers post below `price`.
+        """Units per hour that other sellers add below `price`, net of what they withdraw.
 
-        Robust to one-off dumps: median over snapshot pairs once there are >= 3, otherwise
-        the measurement blended with a prior (a share of demand)."""
+        Mean over the whole measured window (default 48 h), so periodic walls count and a
+        one-off dump is diluted; cancelled or expired units are subtracted, so cancelling
+        and reposting the same wall is not counted again. Blended with a prior (a share of
+        demand) weighted as `prior_hours` of measurement."""
         prior = 0.0 if floor is not None and price <= floor else self.prior_fraction * self.demand_per_hour
-        if not self._pairs:
-            return prior
-
-        def below(prices, cum):
-            i = bisect.bisect_left(prices, price)
-            return cum[i - 1] if i else 0
-
-        if len(self._pairs) >= 3:
-            return statistics.median(below(p, c) / h for h, p, c in self._pairs)
-        qty = sum(below(p, c) for _, p, c in self._pairs)
-        hours = sum(h for h, _, _ in self._pairs)
-        return (qty + prior * self.prior_hours) / (hours + self.prior_hours)
+        i = bisect.bisect_left(self._prices, price)
+        net = max(self._cum[i - 1], 0) if i else 0
+        return (net + prior * self.prior_hours) / (self._hours + self.prior_hours)
 
     def drain(self, price: int, floor: int | None = None) -> float:
         d = self.demand_per_hour
@@ -82,6 +84,28 @@ def remove_cheapest(book: list[tuple[int, int]], units: int) -> list[tuple[int, 
         out.append((price, qty - left))
         left = 0
     return out
+
+
+def subtract_levels(book: list[tuple[int, int]], own: list[tuple[int, int]] | None) -> list[tuple[int, int]]:
+    """The book without our own listings (same (price, qty) aggregation)."""
+    if not own:
+        return book
+    mine = dict(own)
+    out = []
+    for price, qty in book:
+        left = qty - mine.get(price, 0)
+        if left > 0:
+            out.append((price, left))
+    return out
+
+
+def merge_levels(book: list[tuple[int, int]], other: list[tuple[int, int]] | None) -> list[tuple[int, int]]:
+    if not other:
+        return book
+    acc: dict[int, int] = {}
+    for price, qty in (*book, *other):
+        acc[price] = acc.get(price, 0) + qty
+    return sorted(acc.items())
 
 
 def ahead_fn(book: list[tuple[int, int]]):
@@ -196,14 +220,18 @@ class BuyPlan:
 
 
 def best_buy(market: Market, fair: float, min_margin: float, hold_days: float,
-             max_units: float, max_spend: float, max_options: int = 30) -> BuyPlan | None:
-    """Try buying up to each cheap price level; keep the plan with the highest profit."""
+             max_units: float, max_spend: float, max_options: int = 30,
+             own: list[tuple[int, int]] | None = None) -> BuyPlan | None:
+    """Try buying up to each cheap price level; keep the plan with the highest profit.
+
+    `market.book` holds only what we can buy (others' listings). `own`: our listings of
+    the item, which cannot be bought but still sell ahead of pricier new tranches."""
     book = market.book
     if not book or fair <= 0:
         return None
     max_buy = (1 - FEE) * fair / (1 + min_margin)
-    options: list[tuple[int, int, int]] = []  # (units, cost, top price)
-    units = cost = 0
+    options: list[tuple[int, int, int, int]] = []  # (units, cost, top price, highest level bought out)
+    units = cost = cleared = 0
     for price, qty in book:
         if price > max_buy or len(options) >= max_options:
             break
@@ -217,14 +245,18 @@ def best_buy(market: Market, fair: float, min_margin: float, hold_days: float,
             break
         units += take
         cost += take * price
-        options.append((units, cost, price))
+        if not partial:
+            cleared = price
+        options.append((units, cost, price, cleared))
         if partial:
             break
     best: BuyPlan | None = None
-    for units, cost, top in options:
-        # listings we buy were part of the measured posting rate; don't count them as competition
-        m = replace(market, ignore_inflow_upto=max(market.ignore_inflow_upto, top))
-        ladder = build_ladder(m, remove_cheapest(book, units), units, cost / units, fair, hold_days)
+    for units, cost, top, cleared in options:
+        # recently posted listings we buy out were part of the measured posting rate: they are
+        # not competition. A level we only partly buy (e.g. a fresh wall) still is.
+        m = replace(market, ignore_inflow_upto=max(market.ignore_inflow_upto, cleared))
+        ladder = build_ladder(m, merge_levels(remove_cheapest(book, units), own), units, cost / units,
+                              fair, hold_days)
         if not ladder or not ladder.tranches:
             continue
         plan = BuyPlan(units, cost, top, ladder)

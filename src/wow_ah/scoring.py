@@ -19,9 +19,9 @@ import statistics
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from . import config
+from . import config, trades
 from . import gamedata as exps
-from .market import TICK, Ladder, Market, best_buy, build_ladder, remove_cheapest
+from .market import TICK, Ladder, Market, best_buy, build_ladder, remove_cheapest, subtract_levels
 
 FEE = config.AH_CUT
 CPG = config.COPPER_PER_GOLD
@@ -196,12 +196,25 @@ def units_for_spend(book, spend: float, max_price: float) -> tuple[int, int, int
 
 # --------------------------------------------------------------------------- market inputs
 
-def load_inflow(con, item_ids: list[int], max_pairs: int = 6) -> list[tuple[float, dict[int, list[tuple[int, int]]]]]:
-    """New listings (IDs absent from the previous snapshot) per item, for each recent snapshot pair."""
+INFLOW_PAIRS = 48  # hourly snapshot pairs of competitor activity to average over
+
+
+def load_inflow(con, item_ids: list[int], max_pairs: int = INFLOW_PAIRS, exclude_ids: list[int] | None = None,
+                ) -> list[tuple[float, dict[int, list[tuple[int, int, int, int]]]]]:
+    """Competitor activity per item for each recent snapshot pair:
+    [(hours, {item_id: [(price, new qty, new qty still listed now, cancelled qty)]})].
+
+    New = auction IDs absent from the previous snapshot. Cancelled = auctions that vanished
+    although a cheaper one stayed listed through the pair: the AH sells cheapest first, so
+    they were cancelled or expired, not bought (cf. blizzard.SOLD_SQL). exclude_ids: our own
+    auctions, which are not competitors' activity."""
     snaps = con.execute(
         "select snapshot_ts, raw_file from snapshots where raw_file <> '' order by snapshot_ts desc limit ?",
         [max_pairs + 1],
     ).fetchall()[::-1]
+    if not snaps:
+        return []
+    latest = snaps[-1][1]
     pairs = []
     for (t0, f0), (t1, f1) in zip(snaps, snaps[1:]):
         gap = (t1 - t0).total_seconds() / 3600
@@ -209,16 +222,31 @@ def load_inflow(con, item_ids: list[int], max_pairs: int = 6) -> list[tuple[floa
             continue
         rows = con.execute(
             f"""
-            select c.item_id, c.unit_price, sum(c.quantity)
-            from read_parquet('{f1}') c anti join read_parquet('{f0}') p using (id)
-            where c.item_id in (select unnest(?::integer[]))
-            group by all
+            with p as (select id, item_id, unit_price, quantity from read_parquet('{f0}')
+                       where item_id in (select unnest($1::integer[]))),
+                 c as (select id, item_id, unit_price, quantity from read_parquet('{f1}')
+                       where item_id in (select unnest($1::integer[]))),
+                 mine as (select unnest($2::bigint[]) id),
+                 kept as (select p.item_id, min(p.unit_price) s from p semi join c using (id) group by 1),
+                 new as (
+                   select c.item_id, c.unit_price, sum(c.quantity) q, sum(coalesce(l.quantity, 0)) still
+                   from c anti join p using (id) anti join mine using (id)
+                   left join (select id, quantity from read_parquet('{latest}')) l using (id)
+                   group by all),
+                 cancelled as (
+                   select p.item_id, p.unit_price, sum(p.quantity) q
+                   from p anti join c using (id) anti join mine using (id) join kept using (item_id)
+                   where p.unit_price > kept.s
+                   group by all)
+            select coalesce(n.item_id, x.item_id), coalesce(n.unit_price, x.unit_price),
+                   coalesce(n.q, 0), coalesce(n.still, 0), coalesce(x.q, 0)
+            from new n full join cancelled x using (item_id, unit_price)
             """,
-            [item_ids],
+            [item_ids, exclude_ids or []],
         ).fetchall()
-        per_item: dict[int, list[tuple[int, int]]] = {}
-        for item_id, price, qty in rows:
-            per_item.setdefault(item_id, []).append((price, int(qty)))
+        per_item: dict[int, list[tuple[int, int, int, int]]] = {}
+        for item_id, price, new, still, cancelled in rows:
+            per_item.setdefault(item_id, []).append((price, int(new), int(still), int(cancelled)))
         pairs.append((gap, per_item))
     return pairs
 
@@ -249,8 +277,8 @@ def make_market(sig: Signals, book, inflow: list, own: dict[int, int], own_pairs
         if own_rate < 0.7 * tsm_rate:
             flags.append("recent sales slower than TSM's daily average")
         demand = max(min(tsm_rate, own_rate), 0.5 * tsm_rate)
-    if len(inflow) < 3:
-        flags.append("competitor posting rate partly assumed (fewer than 3 hourly snapshot pairs yet)")
+    if sum(h for h, _ in inflow) < 12:
+        flags.append("competitor posting rate partly assumed (under 12 h of snapshot pairs)")
     market = Market(
         book=book,
         demand_per_hour=demand,
@@ -258,6 +286,24 @@ def make_market(sig: Signals, book, inflow: list, own: dict[int, int], own_pairs
         ignore_inflow_upto=ignore_inflow_upto,
     )
     return market, flags
+
+
+@dataclass
+class Own:
+    """Our own auctions in the latest snapshot (matched from Journalator postings)."""
+    ids: list[int]                                  # all matched auction IDs of the last ~48 h
+    listed: dict[int, list[tuple[int, int]]]        # item_id -> [(unit_price, qty)] still listed
+
+    @classmethod
+    def load(cls, con, snap_ts, raw_file: str) -> "Own":
+        mine = trades.own_auctions(con, snap_ts)
+        return cls(list(mine), trades.own_listings(con, raw_file, mine))
+
+    def qty(self, item_id: int) -> int:
+        return sum(q for _, q in self.listed.get(item_id, []))
+
+    def describe(self, item_id: int) -> list[dict]:
+        return [{"quantity": q, "unit_price_g": gold(p)} for p, q in self.listed.get(item_id, [])]
 
 
 def ladder_dict(ladder: Ladder, avg_cost: float, units: int) -> dict:
@@ -335,7 +381,10 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
     want = {c.lower() for c in categories} if categories else None
 
     signals = load_signals(con)
-    books = load_books(con, raw_file)
+    own = Own.load(con, snap_ts, raw_file)
+    # our own listings cannot be bought: take them out of the book
+    books = {i: b for i, b in ((i, subtract_levels(b, own.listed.get(i)))
+                               for i, b in load_books(con, raw_file).items()) if b}
     pre = []
     for item_id, sig in signals.items():
         if item_id in exclude or not _wanted(sig, want):
@@ -350,16 +399,16 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
         if book[0][0] > (1 - FEE) * fair / (1 + min_margin):
             continue  # nothing listed cheaply enough
         pre.append(item_id)
-    inflow = load_inflow(con, pre)
-    own, own_pairs = load_own_demand(con, pre)
+    inflow = load_inflow(con, pre, exclude_ids=own.ids)
+    sold, sold_pairs = load_own_demand(con, pre)
 
     cands = []
     for item_id in pre:
         sig = signals[item_id]
         fair = sig.fair_value()
-        market, mflags = make_market(sig, books[item_id], inflow, own, own_pairs)
+        market, mflags = make_market(sig, books[item_id], inflow, sold, sold_pairs)
         max_units = sig.sold_per_day * hold_days * market_share
-        plan = best_buy(market, fair, min_margin, hold_days, max_units, cap)
+        plan = best_buy(market, fair, min_margin, hold_days, max_units, cap, own=own.listed.get(item_id))
         if not plan:
             continue
         conf, flags = confidence(sig)
@@ -374,7 +423,8 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
         if len(picks) >= max_items or remaining < min_profit:
             break
         if plan.cost > remaining:
-            plan = best_buy(market, fair, min_margin, hold_days, max_units, remaining)
+            plan = best_buy(market, fair, min_margin, hold_days, max_units, remaining,
+                            own=own.listed.get(sig.item_id))
             if not plan:
                 continue
         if plan.profit < min_profit:
@@ -383,6 +433,9 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
         flags = list(flags)
         if plan.ladder.slow_units:
             flags.append(f"{plan.ladder.slow_units} units may take longer than {hold_days:g} days")
+        if own.qty(sig.item_id):
+            flags.append(f"you already list {own.qty(sig.item_id)} units: not buyable, and they sell "
+                         "before any pricier tranche (see own_listings)")
         picks.append({
             "item_id": sig.item_id,
             "name": sig.name,
@@ -403,6 +456,7 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
             "fair_value_inputs_g": sig.fair_inputs,
             "confidence": round(conf, 2),
             "flags": flags,
+            **({"own_listings": own.describe(sig.item_id)} if own.qty(sig.item_id) else {}),
         })
 
     spent = budget - remaining
@@ -416,6 +470,8 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
         "total_expected_profit_g": gold(sum(p["expected_profit_g"] * CPG for p in picks)),
         "picks": picks,
         "candidates_considered": len(cands),
+        "own_listings_excluded": {"items": len(own.listed),
+                                  "units": sum(own.qty(i) for i in own.listed)},
         "competition_data_hours": round(sum(h for h, _ in inflow), 1),
         "assumptions": {
             "min_net_margin_after_ah_cut": min_margin,
@@ -432,6 +488,9 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
                 "to sell within ~6 h, ~24 h and the holding window, given demand and the rate at "
                 "which other sellers post below that price (measured between hourly snapshots).",
                 "quick_exit is the fallback: just under the cheapest remaining listing.",
+                "Your own listings (Journalator postings matched to snapshot auctions) are not "
+                "offered for buying and not counted as competitors' posting rate; they still "
+                "sell ahead of pricier tranches.",
                 "The order book is from the snapshot time; check the live auction house before buying.",
             ],
         },
@@ -439,21 +498,27 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
 
 
 def sell_plan(con, item_id: int, quantity: int, avg_cost_gold: float, hold_days: float = 3.0,
-              max_price_paid_gold: float | None = None) -> dict:
+              max_price_paid_gold: float | None = None, includes_own_listings: bool = True,
+              own: Own | None = None) -> dict:
+    """includes_own_listings: `quantity` counts the units we already list, so our listings
+    are taken out of the book; False keeps them as competition for `quantity` extra units."""
     snap = latest_snapshot(con)
     if not snap:
         return {"error": "no auction snapshot collected yet"}
     sig = load_signals(con, [item_id]).get(item_id)
+    own = own or Own.load(con, snap[0], snap[1])
     book = load_books(con, snap[1], [item_id]).get(item_id, [])
+    if includes_own_listings:
+        book = subtract_levels(book, own.listed.get(item_id))
     if not sig:
         return {"error": "item not in the latest snapshot"}
     # listings at or below what the user paid are gone if they bought after the snapshot
     remaining = ([(p, q) for p, q in book if p > max_price_paid_gold * CPG]
                  if max_price_paid_gold is not None else book)
-    inflow = load_inflow(con, [item_id])
-    own, pairs = load_own_demand(con, [item_id])
+    inflow = load_inflow(con, [item_id], exclude_ids=own.ids)
+    sold, pairs = load_own_demand(con, [item_id])
     paid = int(max_price_paid_gold * CPG) if max_price_paid_gold is not None else 0
-    market, flags = make_market(sig, remaining, inflow, own, pairs, ignore_inflow_upto=paid)
+    market, flags = make_market(sig, remaining, inflow, sold, pairs, ignore_inflow_upto=paid)
     avg_cost = avg_cost_gold * CPG
     fair = sig.fair_value() or 0
     quick = (remaining[0][0] - TICK) if remaining else fair
@@ -465,6 +530,8 @@ def sell_plan(con, item_id: int, quantity: int, avg_cost_gold: float, hold_days:
         "quantity": quantity,
         "avg_cost_each_g": avg_cost_gold,
         "snapshot_listings_removed_up_to_g": max_price_paid_gold,
+        "own_listings": own.describe(item_id),
+        "own_listings_removed_from_book": includes_own_listings,
         "fair_value_g": gold(fair),
         "demand_units_per_hour": round(market.demand_per_hour),
         "flags": flags,
@@ -533,13 +600,15 @@ def order_book_cost(con, item_id: int, quantity: int) -> dict:
     snap = latest_snapshot(con)
     if not snap:
         return {"error": "no auction snapshot collected yet"}
-    book = load_books(con, snap[1], [item_id]).get(item_id, [])
+    own = Own.load(con, snap[0], snap[1])
+    book = subtract_levels(load_books(con, snap[1], [item_id]).get(item_id, []), own.listed.get(item_id))
     units, cost, top = buy_cost(book, quantity)
     return {
         "item_id": item_id,
         "snapshot_utc": snap[0].isoformat(),
         "requested": quantity,
         "available": sum(q for _, q in book),
+        "own_listed_qty_excluded": own.qty(item_id),
         "units": units,
         "total_cost_g": gold(cost),
         "avg_price_g": gold(cost / units) if units else None,
@@ -551,6 +620,7 @@ def item_report(con, item_id: int) -> dict:
     snap = latest_snapshot(con)
     sig = load_signals(con, [item_id]).get(item_id)
     book = load_books(con, snap[1], [item_id]).get(item_id, []) if snap else []
+    own = Own.load(con, snap[0], snap[1]) if snap else Own([], {})
     fair = sig.fair_value() if sig else None
     daily = con.execute(
         """
@@ -587,6 +657,7 @@ def item_report(con, item_id: int) -> dict:
         "snapshot_utc": snap[0].isoformat() if snap else None,
         "listed_total_qty": sum(q for _, q in book),
         "order_book_lowest_levels": levels,
+        "own_listings_in_book": own.describe(item_id),
         "fair_value_g": gold(fair),
         "fair_value_inputs_g": sig.fair_inputs if sig else {},
         "tsm": {

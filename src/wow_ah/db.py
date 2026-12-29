@@ -42,7 +42,7 @@ create table if not exists commodity_hourly (
 create table if not exists commodity_sold_est (
     snapshot_ts timestamptz not null,  -- the later snapshot of the pair
     item_id integer not null,
-    sold_qty bigint not null,          -- upper bound: cancellations look like sales
+    sold_qty bigint not null,          -- upper bound: a cancel at the bottom of the book looks like a sale
     primary key (item_id, snapshot_ts)
 );
 create table if not exists items (
@@ -163,6 +163,30 @@ create table if not exists journal_failures (
     item_name varchar,
     quantity bigint not null,
     kind varchar                       -- cancelled | expired
+);
+create sequence if not exists rec_seq;
+create table if not exists recommendations (  -- buy / skip calls, checked later (recs.py)
+    rec_id integer primary key default nextval('rec_seq'),
+    created_at timestamptz not null default now(),
+    snapshot_ts timestamptz not null,  -- order book the plan was made from
+    source varchar not null,           -- model | claude | user
+    verdict varchar not null,          -- buy | skip
+    item_id integer not null,
+    reason varchar,
+    horizon_hours double not null,
+    buy_qty bigint not null,
+    buy_up_to bigint,                  -- copper
+    cost bigint not null,              -- copper, total
+    plan varchar not null,             -- JSON [{price, qty, ahead, hours}], copper
+    predicted_profit bigint,           -- copper
+    confidence double,
+    flags varchar,                     -- JSON list
+    context varchar                    -- JSON: floor, fair, demand/h, params
+);
+create table if not exists rec_outcomes (     -- final evaluation once the horizon has passed
+    rec_id integer primary key,
+    evaluated_at timestamptz not null,
+    outcome varchar not null           -- JSON, see recs.evaluate
 );
 """
 

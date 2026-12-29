@@ -73,6 +73,47 @@ def collect_commodities() -> str:
     return f"ingested snapshot {snap_ts:%Y-%m-%d %H:%M} ({n} auctions)"
 
 
+# Units sold between two snapshots. The commodity AH always sells the cheapest units first,
+# so while an auction at price s stays listed from one snapshot to the next, nothing priced
+# above s can have been bought: such auctions that vanished were cancelled or expired.
+# Vanished auctions at or below the cheapest survivor count as sold (a cancel at the very
+# bottom of the book still looks like a sale), as do partial fills and nothing that was
+# about to expire (time_left SHORT).
+SOLD_SQL = """
+with p as (select * from read_parquet('{prev}')),
+     c as (select id, quantity from read_parquet('{cur}')),
+     kept as (select p.item_id, min(p.unit_price) s from p semi join c using (id) group by 1),
+     gone as (
+       select p.item_id, p.quantity q from p anti join c using (id)
+       left join kept using (item_id)
+       where p.time_left <> 'SHORT' and (kept.s is null or p.unit_price <= kept.s)),
+     partial as (
+       select p.item_id, p.quantity - c.quantity q from p join c using (id)
+       where c.quantity < p.quantity)
+select ?::timestamptz, item_id, sum(q)::bigint
+from (select * from gone union all select * from partial)
+group by item_id
+"""
+
+
+def rebuild_sold_est() -> str:
+    """Recompute commodity_sold_est for every snapshot pair whose raw files are still kept."""
+    done = 0
+    with db.connect() as con:
+        snaps = con.execute("select snapshot_ts, raw_file from snapshots order by snapshot_ts").fetchall()
+        for (t0, f0), (t1, f1) in zip(snaps, snaps[1:]):
+            if not (f0 and f1 and Path(f0).exists() and Path(f1).exists()):
+                continue
+            if t1 - t0 > dt.timedelta(hours=2, minutes=30):
+                continue
+            con.execute("begin")
+            con.execute("delete from commodity_sold_est where snapshot_ts = ?", [t1])
+            con.execute("insert into commodity_sold_est " + SOLD_SQL.format(prev=f0, cur=f1), [t1])
+            con.execute("commit")
+            done += 1
+    return f"rebuilt the sold estimate of {done} snapshot pairs"
+
+
 def ingest_snapshot(json_path: Path, snap_ts: dt.datetime, last_modified: str) -> int:
     config.RAW_DIR.mkdir(parents=True, exist_ok=True)
     raw_file = config.RAW_DIR / f"{snap_ts:%Y%m%dT%H%M%S}.parquet"
@@ -118,23 +159,8 @@ def ingest_snapshot(json_path: Path, snap_ts: dt.datetime, last_modified: str) -
             [snap_ts],
         ).fetchone()
         if prev and Path(prev[1]).exists() and (snap_ts - prev[0]) <= dt.timedelta(hours=2, minutes=30):
-            con.execute(
-                f"""
-                insert into commodity_sold_est
-                with p as (select * from read_parquet('{prev[1]}')),
-                     c as (select id, quantity from {cur}),
-                     gone as (  -- vanished before it could have expired
-                       select p.item_id, p.quantity q from p anti join c using (id)
-                       where p.time_left <> 'SHORT'),
-                     partial as (
-                       select p.item_id, p.quantity - c.quantity q from p join c using (id)
-                       where c.quantity < p.quantity)
-                select ?::timestamptz, item_id, sum(q)::bigint
-                from (select * from gone union all select * from partial)
-                group by item_id
-                """,
-                [snap_ts],
-            )
+            con.execute("insert into commodity_sold_est " + SOLD_SQL.format(prev=prev[1], cur=raw_file),
+                        [snap_ts])
         con.execute(
             "insert into snapshots values (?, now(), ?, ?, ?)",
             [snap_ts, n_auctions, n_items, str(raw_file)],
