@@ -38,8 +38,10 @@ exactly these blocks, each only when it has content:
    figure's age only when it is older than ~1 h.
    `**20:22 CET · 500 000 g · Shadow prodán +6 000 g (celkem realizováno 20 000 g)**`
 2. **Deals** table, one row per pick, ✅ buy / ❌ don't:
-   `| | Položka | Nákup | Prodej | Zisk |`
+   `| | Položka | Nákup | Prodá se | Prodej | Zisk |`
    - Nákup: `14 391 ks ≤ 3,01 g (43k)`: quantity, max unit price, total.
+   - Prodá se: `~1 300 ks/h`: region-wide sales per hour (the pick's `demand_units_per_hour`,
+     rounded), so the user can weigh the quantity against how fast the item moves.
    - Prodej: `3,76 g · **24h** · ~14 h`: list price, auction duration, expected time to sell.
      Several tranches go in the same cell, separated by ` / `.
    - Zisk: `+8,1k (19 %)`. For ❌ add half a sentence on why: `+3,6k (8 %): za 35 g se
