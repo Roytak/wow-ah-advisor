@@ -206,7 +206,9 @@ def load_inflow(con, item_ids: list[int], max_pairs: int = INFLOW_PAIRS, exclude
 
     New = auction IDs absent from the previous snapshot. Cancelled = auctions that vanished
     although a cheaper one stayed listed through the pair: the AH sells cheapest first, so
-    they were cancelled or expired, not bought (cf. blizzard.SOLD_SQL). exclude_ids: our own
+    they were cancelled or expired, not bought (cf. blizzard.SOLD_SQL). Blizzard re-keys
+    the remainder of a partly bought auction under new IDs at the same price, so per price
+    level the new units are netted against the vanished ones. exclude_ids: our own
     auctions, which are not competitors' activity."""
     snaps = con.execute(
         "select snapshot_ts, raw_file from snapshots where raw_file <> '' order by snapshot_ts desc limit ?",
@@ -233,20 +235,23 @@ def load_inflow(con, item_ids: list[int], max_pairs: int = INFLOW_PAIRS, exclude
                    from c anti join p using (id) anti join mine using (id)
                    left join (select id, quantity from read_parquet('{latest}')) l using (id)
                    group by all),
-                 cancelled as (
-                   select p.item_id, p.unit_price, sum(p.quantity) q
-                   from p anti join c using (id) anti join mine using (id) join kept using (item_id)
-                   where p.unit_price > kept.s
+                 gone as (
+                   select p.item_id, p.unit_price, sum(p.quantity) q,
+                          sum(p.quantity) filter (where p.unit_price > kept.s) cancelled
+                   from p anti join c using (id) anti join mine using (id) left join kept using (item_id)
                    group by all)
-            select coalesce(n.item_id, x.item_id), coalesce(n.unit_price, x.unit_price),
-                   coalesce(n.q, 0), coalesce(n.still, 0), coalesce(x.q, 0)
-            from new n full join cancelled x using (item_id, unit_price)
+            select coalesce(n.item_id, g.item_id), coalesce(n.unit_price, g.unit_price),
+                   coalesce(n.q, 0), coalesce(n.still, 0), coalesce(g.q, 0), coalesce(g.cancelled, 0)
+            from new n full join gone g using (item_id, unit_price)
             """,
             [item_ids, exclude_ids or []],
         ).fetchall()
         per_item: dict[int, list[tuple[int, int, int, int]]] = {}
-        for item_id, price, new, still, cancelled in rows:
-            per_item.setdefault(item_id, []).append((price, int(new), int(still), int(cancelled)))
+        for item_id, price, new, still, gone, cancelled in rows:
+            cont = min(new, gone)  # re-keyed remainders: neither new supply nor withdrawn
+            new, cancelled = new - cont, cancelled - min(cancelled, cont)
+            if new or cancelled:
+                per_item.setdefault(item_id, []).append((price, int(new), int(min(still, new)), int(cancelled)))
         pairs.append((gap, per_item))
     return pairs
 
@@ -297,7 +302,7 @@ class Own:
     @classmethod
     def load(cls, con, snap_ts, raw_file: str) -> "Own":
         mine = trades.own_auctions(con, snap_ts)
-        return cls(list(mine), trades.own_listings(con, raw_file, mine))
+        return cls(list(mine), trades.own_listings(con, raw_file, mine, trades.own_ledger(con, snap_ts)))
 
     def qty(self, item_id: int) -> int:
         return sum(q for _, q in self.listed.get(item_id, []))

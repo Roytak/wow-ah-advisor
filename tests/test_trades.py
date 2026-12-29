@@ -69,9 +69,10 @@ def test_positions_average_cost_and_since(con):
 
 
 def snapshot(con, tmp_path, ts, auctions):
-    """Write a raw snapshot: auctions = [(id, item_id, quantity, unit_price)]."""
-    f = tmp_path / f"{ts:%H%M}.parquet"
-    rows = ", ".join(f"({a}, {i}, {q}, {p}, 'LONG')" for a, i, q, p in auctions) or "(0, 0, 0, 0, 'LONG')"
+    """Write a raw snapshot: auctions = [(id, item_id, quantity, unit_price[, time_left])]."""
+    f = tmp_path / f"{ts:%d%H%M}.parquet"
+    rows = ", ".join(f"({a[0]}, {a[1]}, {a[2]}, {a[3]}, '{a[4] if len(a) > 4 else 'LONG'}')"
+                     for a in auctions) or "(0, 0, 0, 0, 'LONG')"
     con.execute(f"""copy (select * from (values {rows}) t(id, item_id, quantity, unit_price, time_left)
                     where id > 0) to '{f}' (format parquet)""")
     con.execute("insert into snapshots values (?, ?, ?, 0, ?)", [ts, ts, len(auctions), str(f)])
@@ -95,11 +96,13 @@ def test_own_auctions_match_postings_to_new_auction_ids(con, tmp_path):
     # already partly sold. Posted 7 @ 1.5 g at 13:30, sold out before any snapshot.
     last = snapshot(con, tmp_path, t + 2 * h,
                     others + [(10, 2, 6, 15_000), (11, 2, 3, 15_000), (12, 2, 4, 16_000)])
+    sale = lambda key, minutes, count, price: inv("seller", "Oil", count, count * price,  # noqa: E731
+                                                  (t + dt.timedelta(minutes=minutes)).timestamp(), item_id=2, key=key)
     trades.import_journalator(con, {"postings": [
         post("p1", t + dt.timedelta(minutes=18), 2, 10, 15_000),
         post("p2", t + dt.timedelta(minutes=59), 2, 5, 16_000),
         post("p3", t + dt.timedelta(minutes=68), 2, 7, 15_000),
-    ]})
+    ], "invoices": [sale("s1", 100, 11, 15_000), sale("s2", 110, 1, 16_000)]})
     mine = trades.own_auctions(con, t + 2 * h)
     assert mine == {10: (2, 15_000), 12: (2, 16_000)}
     assert trades.own_listings(con, last, mine) == {2: [(15_000, 6), (16_000, 4)]}
@@ -176,3 +179,49 @@ def test_buy_list_picks_are_logged_once_per_item(con):
     assert recs.log_picks(con, result, {"hold_days": 3}) == []
     rec = recs._row(con, 1)
     assert rec["horizon_hours"] == 72 and rec["cost"] == 95_000 and rec["verdict"] == "buy"
+
+
+def test_own_auction_remainders_are_followed_under_new_ids(con, tmp_path):
+    t = dt.datetime(2026, 12, 29, 12, 22, tzinfo=dt.timezone.utc)
+    h = dt.timedelta(hours=1)
+    snapshot(con, tmp_path, t, [(1, 9, 3, 13_502_200, "VERY_LONG")])
+    snapshot(con, tmp_path, t + h, [(1, 9, 3, 13_502_200, "VERY_LONG"), (20, 9, 5, 13_502_200, "VERY_LONG")])
+    # 3 of ours sold; Blizzard lists the remaining 2 as two new auctions. A stranger's 11 at
+    # the same price and one with more time left than ours had are not ours.
+    last = snapshot(con, tmp_path, t + 2 * h, [
+        (1, 9, 3, 13_502_200, "VERY_LONG"), (21, 9, 1, 13_502_200, "LONG"), (22, 9, 1, 13_502_200, "VERY_LONG"),
+        (23, 9, 11, 13_502_200, "LONG"),
+    ])
+    trades.import_journalator(con, {"postings": [post("e1", t + dt.timedelta(minutes=30), 9, 5, 13_502_200)]})
+    mine = trades.own_auctions(con, t + 2 * h)
+    assert set(mine) == {20, 21, 22}
+    assert trades.own_listings(con, last, mine) == {9: [(13_502_200, 2)]}
+
+
+def test_own_ledger_follows_postings_sales_and_returns(con):
+    t = dt.datetime(2026, 12, 29, 0, 0, tzinfo=dt.timezone.utc)
+    at = lambda hours: (t + dt.timedelta(hours=hours)).timestamp()  # noqa: E731
+    fail = lambda key, hours, count: {"key": key, "time": at(hours), "character": "Alt", "realm": "Draenor",  # noqa: E731
+                                      "item_id": 9, "item_name": "Oil", "count": count, "type": "expired"}
+    trades.import_journalator(con, {
+        "postings": [post("a", t, 9, 5, 15_000), post("b", t + dt.timedelta(minutes=1), 9, 5, 18_000),
+                     post("c", t + dt.timedelta(hours=10), 9, 5, 13_500),
+                     post("d", t + dt.timedelta(hours=14), 9, 5, 13_500)],
+        "invoices": [inv("seller", "Oil", 2, 27_000, at(13), item_id=9, key="s1"),
+                     inv("seller", "Oil", 3, 40_500, at(18), item_id=9, key="s2")],
+        "failures": [fail("f1", 9, 5), fail("f2", 13.5, 5)],
+    })
+    # a and b came back (oldest first), 5 of c+d sold at 13.5: 5 left at that price
+    assert trades.own_ledger(con, t + dt.timedelta(hours=19)) == {9: {13_500: 5}}
+
+
+def test_rekeyed_remainders_are_neither_sold_nor_new(con, tmp_path):
+    from wow_ah import blizzard, scoring
+    t = dt.datetime(2026, 12, 29, 12, 22, tzinfo=dt.timezone.utc)
+    f0 = snapshot(con, tmp_path, t, [(1, 5, 4, 100), (2, 5, 50, 300)])
+    # auction 1: 2 of 4 bought, the other 2 re-keyed as auction 3 at the same price
+    f1 = snapshot(con, tmp_path, t + dt.timedelta(hours=1), [(3, 5, 2, 100), (2, 5, 50, 300)])
+    sold = con.execute(blizzard.SOLD_SQL.format(prev=f0, cur=f1), [t]).fetchall()
+    assert [(i, q) for _, i, q in sold] == [(5, 2)]
+    [(_, per_item)] = scoring.load_inflow(con, [5])
+    assert per_item == {}

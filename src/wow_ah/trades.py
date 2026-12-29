@@ -183,13 +183,21 @@ def positions(con) -> dict:
     return {"since": since, "items": items, "unresolved_sales": unresolved}
 
 
+TIME_LEFT_RANK = {"SHORT": 0, "MEDIUM": 1, "LONG": 2, "VERY_LONG": 3}
+
+
 def own_auctions(con, upto: dt.datetime) -> dict[int, tuple[int, int]]:
     """Auction IDs of our own postings: {auction_id: (item_id, unit_price)}.
 
     Snapshots carry no seller, so each Journalator posting of the last ~48 h is matched
     to an auction that first appears in one of the next two snapshots with the same item
     and unit price and at most the posted quantity (some may already have sold): the
-    exact quantity first, else the largest. Each auction is matched once."""
+    exact quantity first, else the largest. Each auction is matched once.
+
+    Blizzard re-keys the remainder of a partly bought commodity auction: it vanishes and
+    reappears under one or more new IDs at the same price. So when one of ours vanishes,
+    new auctions of the same item and price, with no more time left and together no more
+    units than it had, are taken as its continuation."""
     snaps = [(t, f) for t, f in con.execute(
         "select snapshot_ts, raw_file from snapshots where raw_file <> '' and snapshot_ts between ? and ? "
         "order by snapshot_ts",
@@ -211,7 +219,7 @@ def own_auctions(con, upto: dt.datetime) -> dict[int, tuple[int, int]]:
         """Auctions of our items in snapshot i that were not in snapshot i - 1."""
         if i not in new:
             new[i] = con.execute(
-                f"""select c.id, c.item_id, c.unit_price, c.quantity
+                f"""select c.id, c.item_id, c.unit_price, c.quantity, c.time_left
                     from read_parquet('{snaps[i][1]}') c anti join read_parquet('{snaps[i - 1][1]}') p using (id)
                     where c.item_id in (select unnest(?::integer[]))""",
                 [item_ids],
@@ -219,32 +227,119 @@ def own_auctions(con, upto: dt.datetime) -> dict[int, tuple[int, int]]:
         return new[i]
 
     mine: dict[int, tuple[int, int]] = {}
+    starts: dict[int, list] = {}  # snapshot index -> auctions first seen there
     for ts, item_id, qty, price in posts:
         first = bisect.bisect_right(times, ts)  # first snapshot taken after the posting
         for i in (first, first + 1):
             if not 1 <= i < len(snaps):
                 continue
-            cands = [(aid, q) for aid, iid, p, q in new_ids(i)
+            cands = [(aid, q, tl) for aid, iid, p, q, tl in new_ids(i)
                      if iid == item_id and p == price and q <= qty and aid not in mine]
             if cands:
-                aid, _ = max(cands, key=lambda c: (c[1] == qty, c[1]))
+                aid, q, tl = max(cands, key=lambda c: (c[1] == qty, c[1]))
                 mine[aid] = (item_id, price)
+                starts.setdefault(i, []).append((aid, item_id, price, q, tl))
                 break
+    if not starts:
+        return mine
+
+    alive: dict[int, tuple] = {}  # aid -> (item, price, qty, time_left) in the previous snapshot
+    for i in range(min(starts), len(snaps)):
+        if alive:
+            present = {aid: (q, tl) for aid, q, tl in con.execute(
+                f"select id, quantity, time_left from read_parquet('{snaps[i][1]}') "
+                "where id in (select unnest(?::bigint[]))",
+                [list(alive)],
+            ).fetchall()}
+            nxt = {aid: (it, pr, *present[aid]) for aid, (it, pr, _, _) in alive.items() if aid in present}
+            for aid, (item_id, price, qty, tl) in alive.items():
+                if aid in present:
+                    continue
+                cands = sorted(((q, nid, ntl) for nid, iid, p, q, ntl in new_ids(i)
+                                if iid == item_id and p == price and nid not in mine
+                                and TIME_LEFT_RANK.get(ntl, 3) <= TIME_LEFT_RANK.get(tl, 3)), reverse=True)
+                left = qty
+                for q, nid, ntl in cands:
+                    if q <= left:
+                        mine[nid] = (item_id, price)
+                        nxt[nid] = (item_id, price, q, ntl)
+                        left -= q
+            alive = nxt
+        for aid, item_id, price, q, tl in starts.get(i, []):
+            alive[aid] = (item_id, price, q, tl)
     return mine
 
 
-def own_listings(con, raw_file: str, mine: dict[int, tuple[int, int]]) -> dict[int, list[tuple[int, int]]]:
-    """Our auctions still in the snapshot `raw_file`: item_id -> [(unit_price, quantity)] ascending."""
-    if not mine:
-        return {}
-    rows = con.execute(
-        f"""select item_id, unit_price, sum(quantity) from read_parquet('{raw_file}')
-            where id in (select unnest(?::bigint[])) group by all order by item_id, unit_price""",
-        [list(mine)],
+def own_ledger(con, upto: dt.datetime) -> dict[int, dict[int, int]]:
+    """Units we should still have listed per item and price, from the trade log alone:
+    postings of the last ~48 h minus what came back by mail since. Sales take units from
+    lots at their price, returned (cancelled / expired) units from the oldest lots.
+    An upper bound until the mail is collected: it does not know about sales or expiries
+    whose mail is still in the mailbox."""
+    events = con.execute(
+        """select ts, 0 k, item_id, quantity, unit_price from journal_postings
+           where item_id is not null and unit_price is not null and ts between $1 and $2
+           union all
+           select ts, 1, item_id, quantity, value // quantity from journal_invoices
+           where kind = 'seller' and item_id is not null and ts between $1 and $2
+           union all
+           select ts, 2, item_id, quantity, null from journal_failures
+           where item_id is not null and ts between $1 and $2
+           order by 1, 2""",
+        [upto - dt.timedelta(days=7), upto],
     ).fetchall()
+    lots: dict[int, list[list]] = {}  # item -> [[ts, price, qty]] oldest first
+    for ts, kind, item_id, qty, price in events:
+        q = lots.setdefault(item_id, [])
+        if kind == 0:
+            q.append([ts, price, qty])
+            continue
+        left = qty
+        for lot in sorted(q, key=lambda lot: (lot[1] != price, lot[0])) if kind == 1 else q:
+            take = min(left, lot[2])
+            lot[2] -= take
+            left -= take
+            if not left:
+                break
+        lots[item_id] = [lot for lot in q if lot[2] > 0]
+    out: dict[int, dict[int, int]] = {}
+    for item_id, q in lots.items():
+        for ts, price, qty in q:
+            if ts >= upto - OWN_LOOKBACK:
+                out.setdefault(item_id, {})
+                out[item_id][price] = out[item_id].get(price, 0) + qty
+    return out
+
+
+def own_listings(con, raw_file: str, mine: dict[int, tuple[int, int]],
+                 ledger: dict[int, dict[int, int]] | None = None) -> dict[int, list[tuple[int, int]]]:
+    """Our units in the snapshot `raw_file`: item_id -> [(unit_price, quantity)] ascending.
+    Per price, the larger of the matched auctions and the trade-log ledger, at most what
+    the snapshot lists at that price."""
+    tracked: dict[tuple[int, int], int] = {}
+    if mine:
+        for item_id, price, qty in con.execute(
+            f"""select item_id, unit_price, sum(quantity) from read_parquet('{raw_file}')
+                where id in (select unnest(?::bigint[])) group by all""",
+            [list(mine)],
+        ).fetchall():
+            tracked[(item_id, price)] = int(qty)
+    want = dict(tracked)
+    for item_id, levels in (ledger or {}).items():
+        for price, qty in levels.items():
+            want[(item_id, price)] = max(want.get((item_id, price), 0), qty)
+    if not want:
+        return {}
+    listed = {(i, p): int(q) for i, p, q in con.execute(
+        f"""select item_id, unit_price, sum(quantity) from read_parquet('{raw_file}')
+            where item_id in (select unnest(?::integer[])) group by all""",
+        [sorted({i for i, _ in want})],
+    ).fetchall()}
     out: dict[int, list[tuple[int, int]]] = {}
-    for item_id, price, qty in rows:
-        out.setdefault(item_id, []).append((price, int(qty)))
+    for (item_id, price), qty in sorted(want.items()):
+        q = min(qty, listed.get((item_id, price), 0))
+        if q > 0:
+            out.setdefault(item_id, []).append((price, q))
     return out
 
 

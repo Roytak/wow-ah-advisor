@@ -78,21 +78,29 @@ def collect_commodities() -> str:
 # above s can have been bought: such auctions that vanished were cancelled or expired.
 # Vanished auctions at or below the cheapest survivor count as sold (a cancel at the very
 # bottom of the book still looks like a sale), as do partial fills and nothing that was
-# about to expire (time_left SHORT).
+# about to expire (time_left SHORT). Blizzard re-keys the remainder of a partly bought
+# auction under new IDs at the same price, so new units at the same item and price are
+# netted against the vanished ones: only the difference was sold.
 SOLD_SQL = """
 with p as (select * from read_parquet('{prev}')),
-     c as (select id, quantity from read_parquet('{cur}')),
+     c as (select * from read_parquet('{cur}')),
      kept as (select p.item_id, min(p.unit_price) s from p semi join c using (id) group by 1),
+     new as (select item_id, unit_price, sum(quantity) q from c anti join p using (id) group by all),
      gone as (
-       select p.item_id, p.quantity q from p anti join c using (id)
+       select p.item_id, p.unit_price, sum(p.quantity) q from p anti join c using (id)
        left join kept using (item_id)
-       where p.time_left <> 'SHORT' and (kept.s is null or p.unit_price <= kept.s)),
+       where p.time_left <> 'SHORT' and (kept.s is null or p.unit_price <= kept.s)
+       group by all),
+     gone_net as (
+       select g.item_id, g.q - least(g.q, coalesce(n.q, 0)) q
+       from gone g left join new n using (item_id, unit_price)),
      partial as (
        select p.item_id, p.quantity - c.quantity q from p join c using (id)
        where c.quantity < p.quantity)
 select ?::timestamptz, item_id, sum(q)::bigint
-from (select * from gone union all select * from partial)
+from (select * from gone_net union all select * from partial)
 group by item_id
+having sum(q) > 0
 """
 
 

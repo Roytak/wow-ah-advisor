@@ -15,6 +15,8 @@ the buy-list model.
 - `tools/gold.py`: current gold per character, guild bank and warband bank, read on the
   Mac from the Syndicator addon (Baganator). Standard library only: `python3 -I tools/gold.py`.
 - `deploy/`: `deploy.sh` (rsync, build, restart), `test.sh` (tests in the container on the server).
+- `skills/wow/SKILL.md`: the `/wow` Claude skill (tool workflow and answer format).
+  `~/.claude/skills/wow` is a symlink to this folder, so edits here take effect directly.
 - `tests/`: pytest. Run with `deploy/test.sh`. DuckDB is not installed on the Mac. The
   decoder tests also run locally with plain `python3`.
 
