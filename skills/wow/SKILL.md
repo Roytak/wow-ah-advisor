@@ -33,10 +33,20 @@ show only the results. Write in the user's language (Czech: decimal comma, "ks")
 For "deals", "what should I buy", "what about my holdings" or a combination, answer with
 exactly these blocks, each only when it has content:
 
-1. **Header**, one bold line: snapshot time (CET), gold on the trading character, what
-   sold since the last answer with its profit, total realized profit. Add the gold
-   figure's age only when it is older than ~1 h.
-   `**20:22 CET · 500 000 g · Shadow prodán +6 000 g (celkem realizováno 20 000 g)**`
+1. **Header**, two lines:
+   - Bold status line: 🕐 snapshot time (user's local time, no "CET"), 💰 gold on the
+     trading character, 📈 total realized profit. Add the gold figure's age only when it
+     is older than ~1 h: `💰 412 500 g (stav z 00:04)`.
+   - 💸 line, only when something sold since the last answer: the bold total, then each
+     item sold, largest profit first, separated by ` · `, each with an emoji for its kind
+     (🐟 fish, 🍲 food, 🌿 herb, ⛏️ ore/metal, 🧵 cloth, 🧪 alchemy/reagent, ✨ enchant,
+     💎 gem, 🔨 tool/other). A loss gets 🔻 instead of +.
+   ```
+   **🕐 13:31 · 💰 500 000 g · 📈 realizováno 42 000 g**
+   💸 **+34,3k:** 🐟 Deviate Fish +18,8k · 🍲 Savory +6,5k · 🌿 Stormvine +5,6k · 🔨 Auto-Hammer +2,7k
+   ```
+   Sales the snapshot suggests but the trade log doesn't have yet (mail not collected) go
+   in the closing line, not here.
 2. **Deals** table, one row per pick, ✅ buy / ❌ don't:
    `| | Položka | Nákup | Prodá se | Prodej | Zisk |`
    - Nákup: `14 391 ks ≤ 3,01 g (43k)`: quantity, max unit price, total.
