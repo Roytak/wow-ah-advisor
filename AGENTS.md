@@ -7,7 +7,8 @@ the buy-list model.
 ## Layout
 
 - `src/wow_ah/`: collector jobs (`blizzard`, `tsm`, `undermine`, `gamedata`), model
-  (`scoring`, `market`), own trades (`trades`), recommendation journal (`recs`), MCP tools
+  (`scoring`, `market`), own trades (`trades`), recommendation journal (`recs`), live realm
+  (non-commodity) auctions (`realm`), MCP tools
   (`mcp_server`), CLI (`cli`).
 - `src/wow_ah/journalator.py`: standard-library-only decoder for the Journalator
   addon's log. It runs on the Mac, not in the container.

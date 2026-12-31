@@ -6,7 +6,7 @@ description: WoW EU auction house advisor for flipping commodities (consumables,
 # WoW AH advisor
 
 Tools come from the `wow-ah` MCP server (`buy_list`, `sell_plan`, `item_report`, `order_book_cost`,
-`status`, `log_purchase`, `log_sale`, `holdings`, `watch_item`, `review`, `forget_recommendation`,
+`status`, `realm_item`, `log_purchase`, `log_sale`, `holdings`, `watch_item`, `review`, `forget_recommendation`,
 `query_sql`). If they fail to connect, tell the user
 to check that `ssh wow-ah` works, and that the service is `systemctl --user status wow-ah` there.
 
@@ -123,6 +123,10 @@ hold. Pass `max_price_paid_gold` (highest unit price paid) if they bought after
 ## Other questions
 
 - One item ("is X cheap right now?", "how much for 2000 Y?") → `item_report` / `order_book_cost`.
+- Non-commodities (recipes, gear, pets, anything sold per auction on a realm) →
+  `realm_item(item, realm)`; realm defaults to the user's Draenor. Lead with what buyers
+  actually pay (TSM `avg_sale_price`) and how fast it sells (`sold_per_day_per_realm`),
+  then the realm's current cheapest listings. Listing prices are often far above real sales.
 - "What do I hold / how am I doing?" → sync the trade log, then `holdings` (open
   positions with sell plans and recent postings, realized profit, unresolved sales).
 - Ad-hoc analysis → `query_sql` (read-only DuckDB; prices in copper, 1 g = 10000 c).

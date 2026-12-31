@@ -7,6 +7,7 @@ import re
 from mcp.server import MCPServer
 
 from . import db, recs, scoring, trades
+from . import realm as realm_ah
 from .scoring import gold
 
 mcp = MCPServer(
@@ -15,7 +16,8 @@ mcp = MCPServer(
         "World of Warcraft EU auction house advisor for region-wide commodities "
         "(consumables, crafting reagents). Prices are returned in gold (g). "
         "Use buy_list for 'what should I buy with N gold'; item_report / order_book_cost "
-        "for a single item; status to check data freshness."
+        "for a single item; realm_item for non-commodities (recipes, gear, pets) on a realm; "
+        "status to check data freshness."
     ),
 )
 
@@ -111,6 +113,18 @@ def item_report(item: str) -> dict:
     with db.connect(read_only=True) as con:
         item_id, err = _resolve(con, item)
         return err or scoring.item_report(con, item_id)
+
+
+@mcp.tool()
+def realm_item(item: str, realm: str | None = None) -> dict:
+    """Price of a non-commodity item (recipe, gear, pet, ...) on one realm's auction house,
+    fetched live from the Blizzard API (cached 15 min). Name or item ID; realm slug
+    defaults to the home realm (Draenor). Returns the realm's current listings grouped by
+    buyout price, plus TSM's region-wide stats: avg_sale_price (what buyers actually paid),
+    market_value (typical listing price), sale_rate and sold_per_day per realm.
+    Commodities (reagents, consumables) are region-wide: use item_report for them."""
+    with db.connect(read_only=True) as con:
+        return realm_ah.realm_item(con, item, realm)
 
 
 @mcp.tool()
