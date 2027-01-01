@@ -29,56 +29,57 @@ use the "R2" form in tool arguments.
 
 The user wants compact answers that show only what they act on. Do the work quietly
 (status, trade sync, gold, holdings, buy_list, extra item checks, watchlist logging) and
-show only the results. Write in the user's language (Czech: decimal comma, "ks").
+show only the results. Write in the user's language and number format, and translate the
+labels and examples below into it.
 
 For "deals", "what should I buy", "what about my holdings" or a combination, answer with
 exactly these blocks, each only when it has content:
 
 1. **Header**, two lines:
-   - Bold status line: 🕐 snapshot time (user's local time, no "CET"), 💰 gold on the
+   - Bold status line: 🕐 snapshot time (user's local time, no time zone), 💰 gold on the
      trading character, 📈 total realized profit. Add the gold figure's age only when it
-     is older than ~1 h: `💰 412 500 g (stav z 00:04)`.
+     is older than ~1 h: `💰 412,500 g (as of 00:04)`.
    - 💸 line, only when something sold since the last answer: the bold total, then each
      item sold, largest profit first, separated by ` · `, each with an emoji for its kind
      (🐟 fish, 🍲 food, 🌿 herb, ⛏️ ore/metal, 🧵 cloth, 🧪 alchemy/reagent, ✨ enchant,
      💎 gem, 🔨 tool/other). A loss gets 🔻 instead of +.
    ```
-   **🕐 13:31 · 💰 500 000 g · 📈 realizováno 42 000 g**
-   💸 **+34,3k:** 🐟 Deviate Fish +18,8k · 🍲 Savory +6,5k · 🌿 Stormvine +5,6k · 🔨 Auto-Hammer +2,7k
+   **🕐 13:31 · 💰 500,000 g · 📈 realized 42,000 g**
+   💸 **+34.3k:** 🐟 Deviate Fish +18.8k · 🍲 Savory +6.5k · 🌿 Stormvine +5.6k · 🔨 Auto-Hammer +2.7k
    ```
    Sales the snapshot suggests but the trade log doesn't have yet (mail not collected) go
-   in the closing line, not here, as "možná prodáno". A partly bought auction drops out of
+   in the closing line, not here, as "possibly sold". A partly bought auction drops out of
    the API snapshots within ~2 h while it is still on the AH, so an own auction missing
    from the snapshot is not proof of a sale.
 2. **Deals** table, one row per pick, ✅ buy / ❌ don't:
-   `| | Položka | Nákup | Prodá se | Prodej | Zisk |`
-   - Nákup: `14 391 ks ≤ 3,01 g (43k)`: quantity, max unit price, total.
-   - Prodá se: `~1 300 ks/h`: region-wide sales per hour (the pick's `demand_units_per_hour`,
+   `| | Item | Buy | Sells | List | Profit |`
+   - Buy: `14,391 × ≤ 3.01 g (43k)`: quantity, max unit price, total.
+   - Sells: `~1,300/h`: region-wide sales per hour (the pick's `demand_units_per_hour`,
      rounded), so the user can weigh the quantity against how fast the item moves.
-   - Prodej: `3,76 g · **24h** · ~14 h`: list price, auction duration, expected time to sell.
+   - List: `3.76 g · **24h** · ~14 h`: list price, auction duration, expected time to sell.
      Several tranches go in the same cell, separated by ` / `.
-   - Zisk: `+8,1k (19 %)`. For ❌ add half a sentence on why: `+3,6k (8 %): za 35 g se
-     neprodávalo od 22. 12.`.
+   - Profit: `+8.1k (19 %)`. For ❌ add half a sentence on why: `+3.6k (8 %): nothing has
+     sold at 35 g since Dec 22`.
    - ❌ marks your disagreement with a model pick (log it with `watch_item`). Picks you
      reject stay in the table so the user sees what was considered.
-   - Under the table at most one line, e.g. "Zbylých ~615k nech ležet."
-3. **Holdings: udělej** table, only positions that need an action from the user:
-   `| | Položka | Ks | Co dělat | Doba | Výhled |`, every row 🔧.
+   - Under the table at most one line, e.g. "Leave the remaining ~615k unspent."
+3. **Holdings: to do** table, only positions that need an action from the user:
+   `| | Item | Qty | Action | Duration | Outlook |`, every row 🔧.
    - Actions: list units sitting in bags (open quantity minus own listings in the sell
-     plan), relist after expiry, reprice (`přestav 104,99 → **99,99 g**` when own listings
+     plan), relist after expiry, reprice (`reprice 104.99 → **99.99 g**` when own listings
      sit behind cheaper competition and the sell plan's price clears faster), exit at a
      loss when holding is worse than the quick exit.
-   - Výhled: `~14 h · +5,1k` (expected time to sell, profit).
-   - Then one line naming every other position: `Ostatní běží, nic nedělej: A, B, C`.
-4. At most one closing line, only when something is needed from the user (e.g. "Po
-   nákupu vyber poštu a dej `/reload`.") or when earlier advice turned out wrong.
+   - Outlook: `~14 h · +5.1k` (expected time to sell, profit).
+   - Then one line naming every other position: `Everything else is running, no action: A, B, C`.
+4. At most one closing line, only when something is needed from the user (e.g. "After
+   buying, collect your mail and type `/reload`.") or when earlier advice turned out wrong.
 
 **Auction duration** for every listing you advise: the shortest of 12h / 24h / 48h that
 covers the expected selling time × 1.5. Up to ~8 h → 12h, up to ~16 h → 24h, longer → 48h.
 A longer auction costs a higher deposit, which comes back when it sells.
 
-**Numbers:** totals and profits in thousands (`43k`, `+8,1k`). Exact gold where the user
-types it in game (buy up to, list price). Prices under 1 g in silver (0,19 g → 19 s).
+**Numbers:** totals and profits in thousands (`43k`, `+8.1k`). Exact gold where the user
+types it in game (buy up to, list price). Prices under 1 g in silver (0.19 g → 19 s).
 
 **Leave out** unless it changes the decision (then half a sentence in that row): how the
 model works, flags, break-even, quick exit, units ahead in the queue, data freshness,
@@ -127,7 +128,7 @@ hold. Pass `max_price_paid_gold` (highest unit price paid) if they bought after
 
 - One item ("is X cheap right now?", "how much for 2000 Y?") → `item_report` / `order_book_cost`.
 - Non-commodities (recipes, gear, pets, anything sold per auction on a realm) →
-  `realm_item(item, realm)`; realm defaults to the user's Draenor. Lead with what buyers
+  `realm_item(item, realm)`; realm defaults to the home realm (`WOW_HOME_REALM`). Lead with what buyers
   actually pay (TSM `avg_sale_price`) and how fast it sells (`sold_per_day_per_realm`),
   then the realm's current cheapest listings. Listing prices are often far above real sales.
 - "What do I hold / how am I doing?" → sync the trade log, then `holdings` (open

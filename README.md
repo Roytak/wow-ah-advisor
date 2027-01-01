@@ -29,7 +29,7 @@ server (rootless podman, systemd --user)
  laptop: Claude Code ── MCP server `wow-ah` + `/wow` skill
 ```
 
-The buy-list model, in short (details in [DESIGN.md](DESIGN.md)):
+The buy-list model, in short:
 
 - **Fair value**: median of TSM's average sale price, market value and 60-day
   historical price and of recent daily medians, capped near the last week's prices.
@@ -79,8 +79,9 @@ on your own computer with SSH access to it.
 
    Alternatively pass them as environment variables (`BLIZZARD_CLIENT_ID`, ...).
 
-2. **SSH alias**: the scripts use the host `wow-ah` by default. Add it to `~/.ssh/config`
-   or set `WOW_AH_HOST`, or pass the host as the first argument.
+2. **Local settings**: copy [`.env.example`](.env.example) to `.env` (not in git). The
+   scripts use the SSH host `WOW_AH_HOST` (default `wow-ah`: add it to `~/.ssh/config`,
+   or pass the host as the first argument).
 
 3. **Deploy** from the repo root: `deploy/deploy.sh`. It rsyncs the repo, builds the
    image, installs the Quadlet unit [`deploy/wow-ah.container`](deploy/wow-ah.container)
@@ -140,9 +141,9 @@ wow-ah import-trades < payload.json        # import own trades
 
 With Journalator and Syndicator installed, type `/reload` in game (WoW writes addon data
 only on reload or logout), then run `tools/sync_trades.sh`. It decodes the addon files
-from the WoW folder and imports them on the server; the import is idempotent. The scripts
-look in the default install path on macOS or Windows; elsewhere set `WOW_DIR` to your
-`_retail_` folder (or pass the `.lua` files as arguments). `tools/gold.py` prints the gold per character from Syndicator.
+from the WoW folder and imports them on the server; the import is idempotent. They look in
+the World of Warcraft folder given by `WOW_DIR` in `.env` (default: the standard install
+location on macOS or Windows), or take the `.lua` files as arguments. `tools/gold.py` prints the gold per character from Syndicator.
 
 ## Development
 
@@ -150,8 +151,7 @@ look in the default install path on macOS or Windows; elsewhere set `WOW_DIR` to
   copper (1 g = 10,000 c); MCP tools return gold.
 - Tests: `deploy/test.sh` runs pytest inside the container image on the server. The
   Journalator and Syndicator decoder tests also run locally with plain `python3`.
-- [DESIGN.md](DESIGN.md) describes the architecture and model; [AGENTS.md](AGENTS.md)
-  holds conventions for coding agents working in the repo.
+- [AGENTS.md](AGENTS.md) holds conventions for coding agents working in the repo.
 
 ## License
 

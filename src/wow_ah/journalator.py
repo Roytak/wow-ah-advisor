@@ -4,8 +4,9 @@ Standard library only, so it runs with the system Python next to the game:
 
     python3 -I src/wow_ah/journalator.py [Journalator.lua ...] > trades.json
 
-Without arguments it reads every account's `WTF/Account/*/SavedVariables/Journalator.lua`
-in the WoW `_retail_` folder: `$WOW_DIR`, else the default install path on macOS or Windows.
+Without arguments it reads every account's
+`_retail_/WTF/Account/*/SavedVariables/Journalator.lua` under the World of Warcraft folder:
+`$WOW_DIR`, else the default install location on macOS or Windows.
 The output is the payload for `wow-ah import-trades` (see tools/sync_trades.sh).
 
 Journalator keeps its logs in `JOURNALATOR_ARCHIVE` as Archivist stores, one per
@@ -26,11 +27,11 @@ import struct
 import sys
 import zlib
 
-# WoW's _retail_ folder: $WOW_DIR, else the default install location on macOS / Windows.
+# The World of Warcraft install folder: $WOW_DIR, else the default location on macOS / Windows.
 WOW_DIR = os.environ.get("WOW_DIR") or (
-    r"C:\Program Files (x86)\World of Warcraft\_retail_" if sys.platform == "win32"
-    else "/Applications/World of Warcraft/_retail_")
-DEFAULT_GLOB = os.path.join(WOW_DIR, "WTF", "Account", "*", "SavedVariables", "Journalator.lua")
+    r"C:\Program Files (x86)\World of Warcraft" if sys.platform == "win32"
+    else "/Applications/World of Warcraft")
+DEFAULT_GLOB = os.path.join(WOW_DIR, "_retail_", "WTF", "Account", "*", "SavedVariables", "Journalator.lua")
 
 _ALPHABET = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789()"
 _SIX = {c: i for i, c in enumerate(_ALPHABET)}

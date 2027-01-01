@@ -5,3 +5,8 @@ __pycache__/
 *.duckdb.wal
 data/
 .env
+
+# personal, local only
+CLAUDE.local.md
+DESIGN.md
+bench/

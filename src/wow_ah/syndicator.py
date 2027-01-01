@@ -18,11 +18,11 @@ import os
 import re
 import sys
 
-# WoW's _retail_ folder: $WOW_DIR, else the default install location on macOS / Windows.
+# The World of Warcraft install folder: $WOW_DIR, else the default location on macOS / Windows.
 WOW_DIR = os.environ.get("WOW_DIR") or (
-    r"C:\Program Files (x86)\World of Warcraft\_retail_" if sys.platform == "win32"
-    else "/Applications/World of Warcraft/_retail_")
-DEFAULT_GLOB = os.path.join(WOW_DIR, "WTF", "Account", "*", "SavedVariables", "Syndicator.lua")
+    r"C:\Program Files (x86)\World of Warcraft" if sys.platform == "win32"
+    else "/Applications/World of Warcraft")
+DEFAULT_GLOB = os.path.join(WOW_DIR, "_retail_", "WTF", "Account", "*", "SavedVariables", "Syndicator.lua")
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 KEY = re.compile(r'^\s*\[(?:"((?:[^"\\]|\\.)*)"|(\d+))\]\s*=\s*(.*?),?\s*$')
 FIELDS = {"auctionID": "auction_id", "itemID": "item_id", "itemCount": "quantity",

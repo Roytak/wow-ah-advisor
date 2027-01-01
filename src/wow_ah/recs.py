@@ -4,7 +4,7 @@ Every `buy_list` pick is logged with its full prediction (source "model"); Claud
 user log their own calls with `watch` (verdict "buy" or "skip", with a reason). After the
 horizon, `evaluate` replays the market hour by hour as if the plan had been carried out,
 so a skipped deal is judged on the plan we turned down. `review` puts prediction next to
-outcome and aggregates by source, verdict, confidence and flag. See DESIGN.md.
+outcome and aggregates by source, verdict, confidence and flag.
 """
 from __future__ import annotations
 
@@ -398,7 +398,7 @@ def _summary(entries: list[dict], outcomes: dict[int, dict], recs: dict[int, dic
             "unsold_share_at_horizon": round(unsold / units, 3) if units else None,
         },
         "how_to_read": [
-            "simulated = the plan replayed on the real market after the entry (DESIGN.md, Recommendation journal)",
+            "simulated = the plan replayed on the real market after the entry (recs.evaluate)",
             "profit error < 0: the model was too optimistic; fill hours ratio > 1: sales slower than predicted",
             "a flag or confidence bucket that keeps losing deserves a bigger confidence penalty",
         ],
