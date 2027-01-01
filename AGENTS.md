@@ -1,7 +1,7 @@
 # AGENTS.md
 
 Personal WoW EU commodity auction house advisor: a collector plus MCP tools, running as
-one container on a small Linux server. Read DESIGN.md for architecture, data sources and
+one container on a small Linux server (SSH host alias `wow-ah`, or set `WOW_AH_HOST`). Read DESIGN.md for architecture, data sources and
 the buy-list model.
 
 ## Layout

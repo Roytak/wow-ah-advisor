@@ -1,7 +1,8 @@
 [project]
 name = "wow-ah"
 version = "0.1.0"
-description = "Personal WoW EU commodity auction house advisor (collector + MCP tools)"
+description = "WoW EU commodity auction house advisor (collector + MCP tools for Claude)"
+license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
     "duckdb>=1.4",
@@ -13,7 +14,7 @@ dependencies = [
 wow-ah = "wow_ah.cli:main"
 
 [build-system]
-requires = ["setuptools>=69"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]

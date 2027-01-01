@@ -5,7 +5,7 @@
 # WoW writes the log only on /reload or logout: /reload in game first.
 # Re-importing is idempotent (records are keyed by a hash).
 set -euo pipefail
-HOST="${1:-wow-ah}"
+HOST="${1:-${WOW_AH_HOST:-wow-ah}}"
 shift || true
 cd "$(dirname "$0")/.."
 python3 -I src/wow_ah/journalator.py |

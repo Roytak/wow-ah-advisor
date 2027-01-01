@@ -8,7 +8,8 @@ description: WoW EU auction house advisor for flipping commodities (consumables,
 Tools come from the `wow-ah` MCP server (`buy_list`, `sell_plan`, `item_report`, `order_book_cost`,
 `status`, `realm_item`, `log_purchase`, `log_sale`, `holdings`, `watch_item`, `review`, `forget_recommendation`,
 `query_sql`). If they fail to connect, tell the user
-to check that `ssh wow-ah` works, and that the service is `systemctl --user status wow-ah` there.
+to check that the server is reachable (`ssh wow-ah`) and that the service runs there
+(`systemctl --user status wow-ah`).
 
 ## Showing crafting quality ranks
 

@@ -45,7 +45,10 @@ def backfill(max_requests: int = 900) -> str:
     if not todo:
         return "undermine backfill complete"
 
-    key = config.secret("undermine_api_key")
+    try:
+        key = config.secret("undermine_api_key")
+    except OSError:
+        return "skipped: no undermine_api_key (optional)"
     rows: list[tuple] = []
     status: list[tuple] = []
     done = 0

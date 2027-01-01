@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Run the unit tests in the container image on the server: deploy/test.sh [ssh-host]
+# (default host: $WOW_AH_HOST, else the SSH alias wow-ah)
 set -euo pipefail
-HOST="${1:-wow-ah}"
+HOST="${1:-${WOW_AH_HOST:-wow-ah}}"
 rsync -a --delete --exclude .git --exclude bench --exclude '__pycache__' ./ "$HOST:wow-ah-advisor/"
 ssh "$HOST" 'bash -s' <<'REMOTE'
 set -euo pipefail

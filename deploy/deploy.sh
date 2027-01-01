@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Build and (re)start the service on the server. Run from the repo root on the Mac:
-#   deploy/deploy.sh [ssh-host]
+#   deploy/deploy.sh [ssh-host]   (default: $WOW_AH_HOST, else the SSH alias wow-ah)
 set -euo pipefail
-HOST="${1:-wow-ah}"
+HOST="${1:-${WOW_AH_HOST:-wow-ah}}"
 rsync -a --delete --exclude .git --exclude bench --exclude '__pycache__' ./ "$HOST:wow-ah-advisor/"
 ssh "$HOST" 'bash -s' <<'REMOTE'
 set -euo pipefail
