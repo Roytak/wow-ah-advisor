@@ -78,18 +78,30 @@ def collect_commodities() -> str:
 # above s can have been bought: such auctions that vanished were cancelled or expired.
 # Vanished auctions at or below the cheapest survivor count as sold (a cancel at the very
 # bottom of the book still looks like a sale), as do partial fills and nothing that was
-# about to expire (time_left SHORT). Blizzard re-keys the remainder of a partly bought
-# auction under new IDs at the same price, so new units at the same item and price are
-# netted against the vanished ones: only the difference was sold.
+# about to expire (time_left SHORT). New units at the same item and price are netted against
+# the vanished ones: only the difference was sold.
+# The API drops a partly bought auction from its snapshots within ~2 h (of 15k partly
+# bought auctions, 0.1 % were still in the snapshot two hours later, vs 94 % of untouched
+# ones) while the game still lists it, so an auction partly bought in one of the two
+# previous snapshot pairs (commodity_partial) that vanishes is not counted as sold; its
+# bought part was counted when it was bought. For our own auctions the game client also
+# tells (own_auction_obs, Syndicator): one it still listed later sold only what it lost.
 SOLD_SQL = """
 with p as (select * from read_parquet('{prev}')),
      c as (select * from read_parquet('{cur}')),
      kept as (select p.item_id, min(p.unit_price) s from p semi join c using (id) group by 1),
+     alive as (select auction_id id, arg_min(quantity, observed_at) q from own_auction_obs
+               where observed_at > $1::timestamptz group by 1),
      new as (select item_id, unit_price, sum(quantity) q from c anti join p using (id) group by all),
      gone as (
-       select p.item_id, p.unit_price, sum(p.quantity) q from p anti join c using (id)
+       select p.item_id, p.unit_price, sum(p.quantity - least(p.quantity, coalesce(a.q, 0))) q
+       from p anti join c using (id)
+       left join alive a using (id)
        left join kept using (item_id)
        where p.time_left <> 'SHORT' and (kept.s is null or p.unit_price <= kept.s)
+         and p.id not in (select id from commodity_partial
+                          where snapshot_ts < $1::timestamptz
+                            and snapshot_ts >= $1::timestamptz - interval 150 minutes)
        group by all),
      gone_net as (
        select g.item_id, g.q - least(g.q, coalesce(n.q, 0)) q
@@ -97,28 +109,48 @@ with p as (select * from read_parquet('{prev}')),
      partial as (
        select p.item_id, p.quantity - c.quantity q from p join c using (id)
        where c.quantity < p.quantity)
-select ?::timestamptz, item_id, sum(q)::bigint
+select $1::timestamptz, item_id, sum(q)::bigint
 from (select * from gone_net union all select * from partial)
 group by item_id
 having sum(q) > 0
 """
 
 
-def rebuild_sold_est() -> str:
-    """Recompute commodity_sold_est for every snapshot pair whose raw files are still kept."""
+PARTIAL_SQL = """
+select $1::timestamptz, c.id, c.item_id, c.unit_price, c.quantity
+from read_parquet('{prev}') p join read_parquet('{cur}') c using (id)
+where c.quantity < p.quantity
+"""
+
+
+def _snapshot_pair(con, f0: str, t1: dt.datetime, f1: str, replace: bool = False) -> None:
+    """Partly bought auctions and the sold estimate between two consecutive snapshots."""
+    if replace:
+        con.execute("delete from commodity_partial where snapshot_ts = ?", [t1])
+        con.execute("delete from commodity_sold_est where snapshot_ts = ?", [t1])
+    con.execute("insert into commodity_partial " + PARTIAL_SQL.format(prev=f0, cur=f1), [t1])
+    con.execute("insert into commodity_sold_est " + SOLD_SQL.format(prev=f0, cur=f1), [t1])
+
+
+def rebuild_sold_est(con=None, since: dt.datetime | None = None) -> str:
+    """Recompute commodity_sold_est for every snapshot pair (ending after `since`) whose
+    raw files are still kept."""
+    if con is None:
+        with db.connect() as con:
+            return rebuild_sold_est(con, since)
     done = 0
-    with db.connect() as con:
-        snaps = con.execute("select snapshot_ts, raw_file from snapshots order by snapshot_ts").fetchall()
-        for (t0, f0), (t1, f1) in zip(snaps, snaps[1:]):
-            if not (f0 and f1 and Path(f0).exists() and Path(f1).exists()):
-                continue
-            if t1 - t0 > dt.timedelta(hours=2, minutes=30):
-                continue
-            con.execute("begin")
-            con.execute("delete from commodity_sold_est where snapshot_ts = ?", [t1])
-            con.execute("insert into commodity_sold_est " + SOLD_SQL.format(prev=f0, cur=f1), [t1])
-            con.execute("commit")
-            done += 1
+    snaps = con.execute("select snapshot_ts, raw_file from snapshots order by snapshot_ts").fetchall()
+    for (t0, f0), (t1, f1) in zip(snaps, snaps[1:]):
+        if since and t1 <= since:
+            continue
+        if not (f0 and f1 and Path(f0).exists() and Path(f1).exists()):
+            continue
+        if t1 - t0 > dt.timedelta(hours=2, minutes=30):
+            continue
+        con.execute("begin")
+        _snapshot_pair(con, f0, t1, f1, replace=True)
+        con.execute("commit")
+        done += 1
     return f"rebuilt the sold estimate of {done} snapshot pairs"
 
 
@@ -167,8 +199,7 @@ def ingest_snapshot(json_path: Path, snap_ts: dt.datetime, last_modified: str) -
             [snap_ts],
         ).fetchone()
         if prev and Path(prev[1]).exists() and (snap_ts - prev[0]) <= dt.timedelta(hours=2, minutes=30):
-            con.execute("insert into commodity_sold_est " + SOLD_SQL.format(prev=prev[1], cur=raw_file),
-                        [snap_ts])
+            _snapshot_pair(con, prev[1], snap_ts, str(raw_file))
         con.execute(
             "insert into snapshots values (?, now(), ?, ?, ?)",
             [snap_ts, n_auctions, n_items, str(raw_file)],

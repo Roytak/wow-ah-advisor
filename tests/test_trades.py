@@ -225,3 +225,65 @@ def test_rekeyed_remainders_are_neither_sold_nor_new(con, tmp_path):
     assert [(i, q) for _, i, q in sold] == [(5, 2)]
     [(_, per_item)] = scoring.load_inflow(con, [5])
     assert per_item == {}
+
+
+# ---------------------------------------------------------------- auctions the API leaves out
+
+def _snap(con, tmp_path, ts, rows):
+    f = tmp_path / f"{ts:%H%M}.parquet"
+    values = ", ".join(f"({a}, {i}, {q}, {p}, '{tl}')" for a, i, q, p, tl in rows)
+    con.execute(f"""copy (select * from (values {values}) t(id, item_id, quantity, unit_price, time_left))
+                    to '{f}' (format parquet)""")
+    con.execute("insert into snapshots values (?, now(), ?, 1, ?)", [ts, len(rows), str(f)])
+    return str(f)
+
+
+def test_hidden_own_auction_is_listed_not_sold(con, tmp_path):
+    from wow_ah import blizzard, scoring
+    t1 = dt.datetime(2026, 12, 31, 0, 20, tzinfo=dt.timezone.utc)
+    t2, t3 = t1 + dt.timedelta(hours=1), t1 + dt.timedelta(hours=2)
+    feast, price = 5, 2_759_700
+    con.execute("insert into journal_postings values ('p', ?, 'Me', 'Draenor', ?, 'Feast', 472, ?, 0)",
+                [t1 - dt.timedelta(hours=3), feast, price])
+    other = (200, feast, 50, 2_900_000, "LONG")
+    f1 = _snap(con, tmp_path, t1, [(100, feast, 472, price, "VERY_LONG"), other])
+    f2 = _snap(con, tmp_path, t2, [other])
+    f3 = _snap(con, tmp_path, t3, [other])
+
+    sold = blizzard.SOLD_SQL.format(prev=f1, cur=f2)
+    assert con.execute(sold, [t2]).fetchall()[0][2] == 472   # no word from the game: looks sold
+
+    trades.import_own_auctions(con, {"observed_at": int((t3 + dt.timedelta(hours=1)).timestamp()),
+                                     "characters": {"Me": [{"auction_id": 100, "item_id": feast,
+                                                            "quantity": 416, "expires_at": 1_900_000_000}]}})
+    assert con.execute(sold, [t2]).fetchall()[0][2] == 56    # it was still listed with 416
+
+    assert trades.own_hidden(con, t3, f3) == {100: (feast, price, 416)}
+    own = scoring.Own.load(con, t3, f3)
+    assert own.listed[feast] == [(price, 416)]
+    assert not own.visible.get(feast)                             # not taken out of the book
+    assert trades.own_hidden_intervals(con, feast, t1, t3) == [(price, t1, dt.datetime.fromtimestamp(1_900_000_000, dt.timezone.utc))]
+
+
+def test_partly_bought_auction_that_vanishes_is_a_ghost_not_a_sale(con, tmp_path):
+    from wow_ah import blizzard, scoring
+    t0 = dt.datetime(2026, 12, 30, 22, 20, tzinfo=dt.timezone.utc)
+    ts = [t0 + dt.timedelta(hours=h) for h in range(4)]
+    feast, price = 5, 2_759_700
+    other = (200, feast, 50, 2_900_000, "LONG")
+    con.execute("insert into journal_postings values ('p', ?, 'Me', 'Draenor', ?, 'Feast', 472, ?, 0)",
+                [ts[0] + dt.timedelta(minutes=10), feast, price])
+    files = [
+        _snap(con, tmp_path, ts[0], [other]),
+        _snap(con, tmp_path, ts[1], [(100, feast, 472, price, "VERY_LONG"), other]),
+        _snap(con, tmp_path, ts[2], [(100, feast, 446, price, "VERY_LONG"), other]),  # 26 bought
+        _snap(con, tmp_path, ts[3], [other]),                                          # dropped by the API
+    ]
+    for (f0, f1), t1 in zip(zip(files, files[1:]), ts[1:]):
+        blizzard._snapshot_pair(con, f0, t1, f1)
+    sold = dict(con.execute("select snapshot_ts, sold_qty from commodity_sold_est").fetchall())
+    assert sold == {ts[2]: 26}                      # the vanished 446 are not a sale
+
+    own = scoring.Own.load(con, ts[3], files[3])
+    assert own.listed[feast] == [(price, 446)]
+    assert not own.visible.get(feast)

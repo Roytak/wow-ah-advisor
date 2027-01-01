@@ -104,6 +104,10 @@ def main() -> None:
                 trades.set_since(con, since if since.tzinfo else since.replace(tzinfo=dt.timezone.utc))
             result = trades.import_journalator(con, payload)
             result["since_utc"] = (s := trades.get_since(con)) and s.isoformat()
+            if result.get("new_own_auction_obs"):
+                # auctions the game still listed were not sold: redo the sold estimate
+                seen = dt.datetime.fromtimestamp(payload["own_auctions"]["observed_at"], dt.timezone.utc)
+                result["sold_est"] = blizzard.rebuild_sold_est(con, since=seen - trades.OWN_LOOKBACK)
         json.dump(result, sys.stdout)
         print()
     elif args.cmd == "buy":

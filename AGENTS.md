@@ -12,7 +12,8 @@ the buy-list model.
   (`mcp_server`), CLI (`cli`).
 - `src/wow_ah/journalator.py`: standard-library-only decoder for the Journalator
   addon's log. It runs on the Mac, not in the container.
-- `tools/sync_trades.sh`: Mac → server trade import.
+- `tools/sync_trades.sh`: Mac → server trade import (Journalator log plus our auctions as
+  the game listed them, from Syndicator via `src/wow_ah/syndicator.py`).
 - `tools/gold.py`: current gold per character, guild bank and warband bank, read on the
   Mac from the Syndicator addon (Baganator). Standard library only: `python3 -I tools/gold.py`.
 - `deploy/`: `deploy.sh` (rsync, build, restart), `test.sh` (tests in the container on the server).

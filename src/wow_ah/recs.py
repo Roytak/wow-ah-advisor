@@ -15,7 +15,7 @@ import re
 import statistics
 from pathlib import Path
 
-from . import config, scoring
+from . import config, scoring, trades
 from .market import TICK, ahead_fn, build_ladder, remove_cheapest, subtract_levels
 from .scoring import gold
 
@@ -91,7 +91,7 @@ def watch(con, item_id: int, verdict: str, source: str, reason: str | None,
     snap_ts, raw_file = snap
     sig = scoring.load_signals(con, [item_id]).get(item_id)
     own = scoring.Own.load(con, snap_ts, raw_file)
-    book = subtract_levels(scoring.load_books(con, raw_file, [item_id]).get(item_id, []), own.listed.get(item_id))
+    book = subtract_levels(scoring.load_books(con, raw_file, [item_id]).get(item_id, []), own.visible.get(item_id))
     if not sig or not book:
         return {"error": "item not listed in the latest snapshot"}
     fair = sig.fair_value() or book[0][0]
@@ -171,13 +171,19 @@ def _floors(con, item_id: int, t0: dt.datetime, end: dt.datetime, buy_qty: int):
         "select snapshot_ts, min_price from commodity_hourly where item_id = ? and snapshot_ts between ? and ?",
         [item_id, t0, end],
     ).fetchall())
+    # our own auctions the snapshots left out while the game still listed them
+    hidden = trades.own_hidden_intervals(con, item_id, t0, end)
     out, fallback = [], 0
     for t, _ in snaps:
         if t in floors:
-            out.append((t, floors[t]))
+            floor = floors[t]
         else:
             fallback += 1
-            out.append((t, hourly.get(t)))
+            floor = hourly.get(t)
+        for price, since, until in hidden:
+            if since < t <= until and (floor is None or price < floor):
+                floor = price
+        out.append((t, floor))
     return out, fallback
 
 

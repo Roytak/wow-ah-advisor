@@ -21,7 +21,7 @@ from pathlib import Path
 
 from . import config, trades
 from . import gamedata as exps
-from .market import TICK, Ladder, Market, best_buy, build_ladder, remove_cheapest, subtract_levels
+from .market import TICK, Ladder, Market, best_buy, build_ladder, merge_levels, remove_cheapest, subtract_levels
 
 FEE = config.AH_CUT
 CPG = config.COPPER_PER_GOLD
@@ -295,14 +295,30 @@ def make_market(sig: Signals, book, inflow: list, own: dict[int, int], own_pairs
 
 @dataclass
 class Own:
-    """Our own auctions in the latest snapshot (matched from Journalator postings)."""
+    """Our own auctions at a snapshot: matched from Journalator postings, plus the ones the
+    game client listed (Syndicator) that the snapshot left out."""
     ids: list[int]                                  # all matched auction IDs of the last ~48 h
     listed: dict[int, list[tuple[int, int]]]        # item_id -> [(unit_price, qty)] still listed
+    visible: dict[int, list[tuple[int, int]]] | None = None  # the part in the snapshot's book
+
+    def __post_init__(self):
+        if self.visible is None:
+            self.visible = self.listed
 
     @classmethod
     def load(cls, con, snap_ts, raw_file: str) -> "Own":
-        mine = trades.own_auctions(con, snap_ts)
-        return cls(list(mine), trades.own_listings(con, raw_file, mine, trades.own_ledger(con, snap_ts)))
+        # auctions the API dropped are still listed, not re-keyed: don't follow them to new IDs
+        still = set(trades.alive_later(con, snap_ts)) | trades.recent_partial_ids(con, snap_ts)
+        mine = trades.own_auctions(con, snap_ts, still_listed=still)
+        hidden = trades.own_hidden(con, snap_ts, raw_file, mine)
+        by_price: dict[int, dict[int, int]] = {}
+        for item_id, price, qty in hidden.values():
+            by_price.setdefault(item_id, {})
+            by_price[item_id][price] = by_price[item_id].get(price, 0) + qty
+        visible = trades.own_listings(con, raw_file, mine, trades.own_ledger(con, snap_ts), by_price)
+        listed = {i: merge_levels(visible.get(i, []), sorted(by_price.get(i, {}).items()))
+                  for i in {*visible, *by_price}}
+        return cls([*mine, *hidden], listed, visible)
 
     def qty(self, item_id: int) -> int:
         return sum(q for _, q in self.listed.get(item_id, []))
@@ -388,7 +404,7 @@ def buy_list(con, budget_gold: float, min_margin: float = 0.05, hold_days: float
     signals = load_signals(con)
     own = Own.load(con, snap_ts, raw_file)
     # our own listings cannot be bought: take them out of the book
-    books = {i: b for i, b in ((i, subtract_levels(b, own.listed.get(i)))
+    books = {i: b for i, b in ((i, subtract_levels(b, own.visible.get(i)))
                                for i, b in load_books(con, raw_file).items()) if b}
     pre = []
     for item_id, sig in signals.items():
@@ -514,7 +530,9 @@ def sell_plan(con, item_id: int, quantity: int, avg_cost_gold: float, hold_days:
     own = own or Own.load(con, snap[0], snap[1])
     book = load_books(con, snap[1], [item_id]).get(item_id, [])
     if includes_own_listings:
-        book = subtract_levels(book, own.listed.get(item_id))
+        book = subtract_levels(book, own.visible.get(item_id))
+    else:  # our listings the snapshot left out still sell ahead of the extra units
+        book = merge_levels(book, subtract_levels(own.listed.get(item_id, []), own.visible.get(item_id)))
     if not sig:
         return {"error": "item not in the latest snapshot"}
     # listings at or below what the user paid are gone if they bought after the snapshot
@@ -606,7 +624,7 @@ def order_book_cost(con, item_id: int, quantity: int) -> dict:
     if not snap:
         return {"error": "no auction snapshot collected yet"}
     own = Own.load(con, snap[0], snap[1])
-    book = subtract_levels(load_books(con, snap[1], [item_id]).get(item_id, []), own.listed.get(item_id))
+    book = subtract_levels(load_books(con, snap[1], [item_id]).get(item_id, []), own.visible.get(item_id))
     units, cost, top = buy_cost(book, quantity)
     return {
         "item_id": item_id,

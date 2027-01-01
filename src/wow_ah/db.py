@@ -39,6 +39,17 @@ create table if not exists commodity_hourly (
     price_p10 bigint,               -- price reached after 10% of listed quantity
     primary key (item_id, snapshot_ts)
 );
+-- Auctions partly bought between two snapshots (remaining quantity). The API drops such an
+-- auction from its snapshots within ~2 h although it stays on the AH, so its vanishing is
+-- not a sale (see blizzard.SOLD_SQL).
+create table if not exists commodity_partial (
+    snapshot_ts timestamptz not null,  -- the later snapshot of the pair
+    id bigint not null,
+    item_id integer not null,
+    unit_price bigint not null,
+    quantity bigint not null,          -- left after the partial buy
+    primary key (snapshot_ts, id)
+);
 create table if not exists commodity_sold_est (
     snapshot_ts timestamptz not null,  -- the later snapshot of the pair
     item_id integer not null,
@@ -163,6 +174,18 @@ create table if not exists journal_failures (
     item_name varchar,
     quantity bigint not null,
     kind varchar                       -- cancelled | expired
+);
+-- Our auctions as the game client listed them (Syndicator addon, written on /reload or
+-- logout). Positive evidence only: an auction listed here was on the AH at observed_at,
+-- even when the API snapshot left it out; one missing here may still be listed.
+create table if not exists own_auction_obs (
+    observed_at timestamptz not null,  -- SavedVariables file time
+    character varchar not null,
+    auction_id bigint not null,
+    item_id integer not null,
+    quantity bigint not null,
+    expires_at timestamptz,
+    primary key (observed_at, auction_id)
 );
 create sequence if not exists rec_seq;
 create table if not exists recommendations (  -- buy / skip calls, checked later (recs.py)

@@ -46,7 +46,9 @@ exactly these blocks, each only when it has content:
    💸 **+34,3k:** 🐟 Deviate Fish +18,8k · 🍲 Savory +6,5k · 🌿 Stormvine +5,6k · 🔨 Auto-Hammer +2,7k
    ```
    Sales the snapshot suggests but the trade log doesn't have yet (mail not collected) go
-   in the closing line, not here.
+   in the closing line, not here, as "možná prodáno". A partly bought auction drops out of
+   the API snapshots within ~2 h while it is still on the AH, so an own auction missing
+   from the snapshot is not proof of a sale.
 2. **Deals** table, one row per pick, ✅ buy / ❌ don't:
    `| | Položka | Nákup | Prodá se | Prodej | Zisk |`
    - Nákup: `14 391 ks ≤ 3,01 g (43k)`: quantity, max unit price, total.
