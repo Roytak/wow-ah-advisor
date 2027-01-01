@@ -140,9 +140,9 @@ wow-ah import-trades < payload.json        # import own trades
 
 With Journalator and Syndicator installed, type `/reload` in game (WoW writes addon data
 only on reload or logout), then run `tools/sync_trades.sh`. It decodes the addon files
-from the default macOS WoW install path and imports them on the server; the import is
-idempotent. On other systems pass the `Journalator.lua` path to `src/wow_ah/journalator.py`
-yourself. `tools/gold.py` prints the gold per character from Syndicator.
+from the WoW folder and imports them on the server; the import is idempotent. The scripts
+look in the default install path on macOS or Windows; elsewhere set `WOW_DIR` to your
+`_retail_` folder (or pass the `.lua` files as arguments). `tools/gold.py` prints the gold per character from Syndicator.
 
 ## Development
 

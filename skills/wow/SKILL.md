@@ -167,7 +167,7 @@ sales when their mail is collected, plus postings and cancelled/expired auctions
 writes the log only on `/reload` or logout.
 
 1. Ask the user to collect AH mail and type `/reload` in game (skip it if they just did).
-2. Run `tools/sync_trades.sh` from `~/Projects/wow-ah-advisor`. It decodes
+2. Run `tools/sync_trades.sh` from the repo root. It decodes
    SavedVariables/Journalator.lua locally and imports it on the server. It is idempotent and
    prints the counts of new invoices, postings and failures.
 3. Call `holdings`. If `unresolved_sales` is not empty, say which sales could not be

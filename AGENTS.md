@@ -46,7 +46,8 @@ auctions. WoW writes the log to disk only on `/reload` or logout.
 
 1. The user collects their mail and types `/reload`.
 2. Run `tools/sync_trades.sh`. It decodes
-   `/Applications/World of Warcraft/_retail_/WTF/Account/*/SavedVariables/Journalator.lua`
+   `WTF/Account/*/SavedVariables/Journalator.lua` in the WoW `_retail_` folder (`$WOW_DIR`,
+   default `/Applications/World of Warcraft/_retail_` on macOS)
    and pipes the JSON to `wow-ah import-trades` on the server. The import is idempotent; records
    are keyed by a hash.
 3. The `holdings` MCP tool then shows open positions (bought − sold, average cost) with

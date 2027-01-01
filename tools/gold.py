@@ -2,7 +2,7 @@
 """Print gold per character, guild bank and warband bank from the Syndicator addon.
 
 Syndicator (part of Baganator) saves each character's money when the game writes
-SavedVariables, which happens on /reload or logout. Standard library only; run on the Mac:
+SavedVariables, which happens on /reload or logout. Standard library only; run next to the game (WoW folder: $WOW_DIR or the default path):
     python3 -I tools/gold.py [path/to/Syndicator.lua]
 Prints JSON: {"file_mtime_utc", "characters": {name: gold}, "guilds": {...}, "warband": gold}.
 """
@@ -13,8 +13,11 @@ import os
 import re
 import sys
 
-DEFAULT_GLOB = ("/Applications/World of Warcraft/_retail_/WTF/Account/*/SavedVariables/"
-                "Syndicator.lua")
+# WoW's _retail_ folder: $WOW_DIR, else the default install location on macOS / Windows.
+WOW_DIR = os.environ.get("WOW_DIR") or (
+    r"C:\Program Files (x86)\World of Warcraft\_retail_" if sys.platform == "win32"
+    else "/Applications/World of Warcraft/_retail_")
+DEFAULT_GLOB = os.path.join(WOW_DIR, "WTF", "Account", "*", "SavedVariables", "Syndicator.lua")
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 KEY = re.compile(r'^\s*\[(?:"((?:[^"\\]|\\.)*)"|(\d+))\]\s*=\s*(.*?),?\s*$')
 
