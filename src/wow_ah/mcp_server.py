@@ -1,4 +1,4 @@
-"""MCP tools for Claude (stdio). Started per session via `ssh wow-ah podman exec -i wow-ah wow-ah mcp`."""
+"""MCP tools (stdio). Started per session via `ssh wow-ah podman exec -i wow-ah wow-ah mcp`."""
 from __future__ import annotations
 
 import datetime as dt

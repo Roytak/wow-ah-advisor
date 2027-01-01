@@ -17,7 +17,7 @@ README.md describes the architecture, data sources and the buy-list model.
 - `tools/gold.py`: current gold per character, guild bank and warband bank, read from the
   Syndicator addon. Standard library only: `python3 -I tools/gold.py`.
 - `deploy/`: `deploy.sh` (rsync, build, restart), `test.sh` (tests in the container on the server).
-- `skills/wow/SKILL.md`: the `/wow` Claude skill (tool workflow and answer format).
+- `skills/wow/SKILL.md`: the `wow` agent skill (tool workflow and answer format).
 - `tests/`: pytest. Run with `deploy/test.sh` (DuckDB need not be installed locally). The
   decoder tests also run locally with plain `python3`.
 - Local, not in git: `.env` (settings for the scripts), `CLAUDE.local.md` (personal notes

@@ -3,7 +3,8 @@
 A personal World of Warcraft (EU retail) auction house advisor for flipping
 **region-wide commodities**: consumables, crafting reagents, ore, herbs, fish.
 It answers questions like *"I have 100k gold, what should I buy today and where do I
-sell it?"* through [Claude](https://claude.com/claude-code) via MCP tools.
+sell it?"* through an AI assistant, via [MCP](https://modelcontextprotocol.io/) tools and
+an agent skill.
 
 It is two things in one container:
 
@@ -11,7 +12,7 @@ It is two things in one container:
   (Blizzard API), plus TradeSkillMaster region statistics, Undermine price history and
   item metadata, and keeps them in DuckDB;
 - an **MCP server** (stdio) with tools such as `buy_list`, `sell_plan`, `item_report`,
-  `holdings` and `review`, which Claude Code calls to build and check recommendations.
+  `holdings` and `review`, which any MCP client calls to build and check recommendations.
 
 > This is a hobby project built for one player's workflow. It works for me, but it is
 > not a polished product: expect rough edges, EU-only defaults and no support.
@@ -26,7 +27,7 @@ server (rootless podman, systemd --user)
      └─ /data: ah.duckdb + raw/<snapshot>.parquet (kept 30 days)
           ▲
           │ ssh -T wow-ah podman exec -i wow-ah wow-ah mcp     (stdio MCP, no open ports)
- laptop: Claude Code ── MCP server `wow-ah` + `/wow` skill
+ laptop: MCP client (AI assistant) ── MCP server `wow-ah` + `wow` skill
 ```
 
 The buy-list model, in short:
@@ -66,8 +67,8 @@ Respect each source's terms. The collector deletes raw Blizzard snapshots after 
 
 ## Setup
 
-Requirements: a Linux machine with podman (or Docker) that can run 24/7, and Claude Code
-on your own computer with SSH access to it.
+Requirements: a Linux machine with podman (or Docker) that can run 24/7, and an MCP client
+(an AI assistant or agent that supports MCP) on your own computer with SSH access to it.
 
 1. **Secrets** on the server, one value per file (mode 600):
 
@@ -96,15 +97,30 @@ on your own computer with SSH access to it.
      -v ~/.config/wow-ah/secrets:/run/secrets/wow-ah:ro wow-ah serve
    ```
 
-4. **Connect Claude Code** to the MCP server:
+4. **Connect your MCP client** to the server. The MCP server speaks stdio over SSH, so
+   register this command as a stdio server in your client's configuration:
 
    ```
-   claude mcp add wow-ah -- ssh -T wow-ah podman exec -i wow-ah wow-ah mcp
+   ssh -T wow-ah podman exec -i wow-ah wow-ah mcp
    ```
 
-   Optionally link the skill, which tells Claude how to use the tools and format answers:
-   `ln -s "$PWD/skills/wow" ~/.claude/skills/wow`. The skill reflects my own
-   preferences (compact tables, answers in Czech); adapt it to yours.
+   For clients that use the common JSON format:
+
+   ```json
+   {
+     "mcpServers": {
+       "wow-ah": {
+         "command": "ssh",
+         "args": ["-T", "wow-ah", "podman", "exec", "-i", "wow-ah", "wow-ah", "mcp"]
+       }
+     }
+   }
+   ```
+
+   Optionally install the skill [`skills/wow`](skills/wow/SKILL.md) (a `SKILL.md` in the
+   Agent Skills format) in your assistant's skills folder. It tells the assistant how to
+   combine the tools and how to format answers. It reflects my own preferences (compact
+   tables with emoji); adapt it to yours.
 
 5. Give the collector a day or two: the demand and competitor models need a few dozen
    hourly snapshots, and the Undermine backfill runs gradually.
@@ -115,7 +131,7 @@ Settings via environment variables: `WOW_REGION` (default `eu`), `WOW_LOCALE`
 
 ## Usage
 
-Ask Claude in plain language, for example *"I want to invest 200k gold, only Midnight
+Ask your assistant in plain language, for example *"I want to invest 200k gold, only Midnight
 reagents"*, *"how do I sell 3,000 Arcanoweave I bought at 12 g?"* or *"how are my
 holdings?"*. Under the hood these map to MCP tools:
 

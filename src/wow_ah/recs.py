@@ -1,6 +1,6 @@
 """Recommendation journal: buy / skip calls, checked later against what the market did.
 
-Every `buy_list` pick is logged with its full prediction (source "model"); Claude or the
+Every `buy_list` pick is logged with its full prediction (source "model"); the assistant or the
 user log their own calls with `watch` (verdict "buy" or "skip", with a reason). After the
 horizon, `evaluate` replays the market hour by hour as if the plan had been carried out,
 so a skipped deal is judged on the plan we turned down. `review` puts prediction next to

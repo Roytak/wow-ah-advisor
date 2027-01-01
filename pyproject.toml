@@ -1,7 +1,7 @@
 [project]
 name = "wow-ah"
 version = "0.1.0"
-description = "WoW EU commodity auction house advisor (collector + MCP tools for Claude)"
+description = "WoW EU commodity auction house advisor (collector + MCP server)"
 license = "MIT"
 requires-python = ">=3.12"
 dependencies = [
