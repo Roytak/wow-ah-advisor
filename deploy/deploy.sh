@@ -14,4 +14,11 @@ systemctl --user daemon-reload
 systemctl --user restart wow-ah.service
 sleep 3
 systemctl --user --no-pager status wow-ah.service | head -5
+# Drop superseded wow-ah builds (untagged images with our entrypoint); other projects'
+# dangling images on the host are left alone.
+for id in $(podman images -q --filter dangling=true); do
+  if [ "$(podman image inspect -f '{{.Config.Entrypoint}}' "$id")" = "[wow-ah]" ]; then
+    podman rmi "$id" >/dev/null 2>&1 || true
+  fi
+done
 REMOTE
